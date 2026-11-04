@@ -4677,7 +4677,160 @@ sorted E: 1 2 5 8 9
 
 ## Beyond seeds: whole native programs
 
-A seed is a *fragment* of native code you call from BASIC. A whole native *program* is a **POD**, and around it sits a small toolchain that runs on the machine itself: the **tcc** C compiler, static-library **packets** (`.PKT`), and the **grow** build system. Those, the `RUN`/`PODLOAD`/`PODINFO` commands that drive them, the POD and PKT file formats, and how to build BerryBasiC itself from source, are all covered in the book **BerryBasiC Manual**, found at https://leanpub.com/berrybasicmanual. This reference stays with the BASIC language.
+A seed is a *fragment* of native code you call from BASIC. A whole native *program* is a **POD**, and around it sits a small toolchain that runs on the machine itself: the **tcc** C compiler, static-library **packets** (`.PKT`), and the **grow** build system. Those, the `RUN`/`PODLOAD`/`PODINFO` commands that drive them, the POD and PKT file formats, and how to build BerryBasiC itself from source, are all covered in the book **BerryBasiC Manual**, found at https://leanpub.com/berrybasicmanual. This reference stays with the BASIC language, apart from the short walk-through in the next chapter, which takes a "Hello, world" C program from source to screen on the machine itself.
+
+# Your First C Program on the Machine
+
+This chapter is a practical walk-through: write a small C program on the BerryBasiC machine (real Pi or QEMU), compile it there with the on-card **tcc**, and run it.
+
+The classical minimal Hello World program, using the ordinary C library:
+
+```c
+#include <stdio.h>
+#include <pod.h>
+
+POD_NAME("main")
+POD_NEEDS(CAP_CONSOLE, "CONSOLE=prints hello")
+
+int main(void)
+{
+    printf("Hello, world!\n");
+    return 0;
+}
+```
+
+The two `POD_` lines are the program's **manifest**. `POD_NEEDS` is not optional decoration. Without it the program prints nothing (see *Declaring capabilities* below).
+
+## Compiling with `tcc`
+
+A native program on BerryBasiC is a **POD** (a flat, position-independent executable), not a Unix ELF file. The on-card compiler is TinyCC, extended with a POD output format, and you select that format with **`-pod`**.
+
+> **Why `crt1.o not found`?** Without `-pod`, tcc behaves like a normal Unix compiler: it tries to produce an ELF executable and links in the C runtime start-up objects `crt1.o` and `crti.o`. BerryBasiC has no such files, so the link fails. With `-pod` the link is static and freestanding, and no `crt*.o` files are involved. **Always pass `-pod` when building a program.**
+
+How you compile depends on which entry point the program uses.
+
+**A `pod_main` program** talks to the machine directly through the services table and needs nothing else:
+
+```c
+#include <pod.h>
+POD_NAME("hello")
+POD_NEEDS(CAP_CONSOLE, "CONSOLE=prints a greeting")
+int pod_main(const BerryServices *svc, int argc, const char *const *argv) {
+    static const char m[] = "hi\n"; svc->puts(m, sizeof m - 1); return 0;
+}
+```
+
+```
+tcc -pod HELLO.C -o HELLO.POD
+```
+
+**A `main()` program** that uses `<stdio.h>`, `<stdlib.h>`, `<string.h>` and friends (like `MAIN.C` above) also needs the C library runtime:
+
+- `/sys/lib/CRT0.O`: the start-up shim that bridges the machine's `pod_main` entry to your `main()` and makes `exit()` work,
+- `/sys/lib/SOFTFP.O`: the 128-bit soft-float runtime that `printf` and double maths reach,
+- `-l CORE`: the C library itself (`/sys/lib/CORE.PKT`).
+
+```
+tcc -pod /sys/lib/CRT0.O /sys/lib/SOFTFP.O MAIN.C -l CORE -o MAIN.POD
+```
+
+You do not need any `-I` or `-L` flags: tcc's default header path on the machine is `/sys/include`, and its default library path is `/sys/lib`. File names are case-insensitive, so `MAIN.C` is recognised as C source.
+
+If any of the three is missing, the link stops with `unresolved reference to '...'` errors. Without `CRT0.O`, the error names `berry_svc`. Without `-l CORE`, it names library internals such as `setjmp` and `__pod_exit_jmp`, or the library functions you call, such as `printf`.
+
+### Letting `grow` do it
+
+The **grow** build system works out all of the above for you. To start a new program:
+
+```
+grow new pod HELLO
+grow HELLO
+```
+
+`grow new pod` creates `HELLO.C` (a `main()` stub that already carries a `POD_NEEDS(CAP_CONSOLE, ...)` manifest) and a `GROW` build file with a target like this:
+
+```
+pod HELLO
+    source HELLO.C
+    use    CORE
+    needs  CONSOLE
+```
+
+`use CORE` tells grow that this is a `main()` program, so it links `CRT0.O`, `SOFTFP.O` and `CORE` automatically. The finished POD goes into the project's output directory (`build` by default).
+
+## Running the program
+
+Run a POD with `RUN` and its file name:
+
+```
+RUN "MAIN.POD"
+```
+
+To pass command-line arguments, give them as one string after a comma. They are split on spaces into `argv` for `main()`, and `argv[0]` is the program's name:
+
+```
+RUN "MAIN.POD", "foo bar 42"
+```
+
+> **Why doesn't typing `MAIN` run it?** A bare word at the prompt runs as a command only if a matching POD exists in **`/sys`**: typing `tcc` runs `/sys/TCC.POD`, `view` runs `/sys/VIEW.POD`, and so on, with the rest of the line passed as arguments. A POD in your own directory has to be started with `RUN`. If you want your program available as a command from anywhere, copy it into `/sys`; then `MAIN foo bar 42` works at the prompt.
+>
+> BASIC keywords always win over `/sys` commands, so a command whose name is also a keyword can never be reached by typing it. That is why the editor is `ED` (not `EDIT`) and the file printer is `VIEW` (not `SHOW`, which is the debugger's `SHOW var`). Do not give your own `/sys` program a keyword's name; if you do, typing it runs the keyword and usually ends in `Unexpected text after the statement`. Such a POD can still be started by its full path: `RUN "/SYS/NAME.POD", "args"`.
+
+## Declaring capabilities
+
+A POD has to declare which parts of the machine it needs, and the loader gives it **only** those services. Each service the program did not ask for is replaced with a harmless stub that refuses the request. For console output, that stub does nothing at all.
+
+> **Why does my program print nothing?** If the source has no `POD_NEEDS(CAP_CONSOLE, ...)`, the program is not given the console. `printf`, `puts` and `putchar` still compile, link and run, but every byte they write reaches a `puts` stub that drops it. The program finishes normally, with no error and no output.
+
+The fix is to declare what the program uses, then rebuild:
+
+```c
+POD_NEEDS(CAP_CONSOLE, "CONSOLE=prints hello")
+```
+
+Combine flags with `|` when a program needs more. For example, `VIEW` declares:
+
+```c
+POD_NEEDS(CAP_CONSOLE | CAP_FILES | CAP_HEAP,
+          "CONSOLE=prints the file; FILES=reads it; HEAP=buffers")
+```
+
+The commonly used capabilities are:
+
+| Capability     | Gives the program                                             |
+| -------------- | ------------------------------------------------------------- |
+| `CAP_CONSOLE`  | text output, keyboard and mouse input, sound, the clipboard   |
+| `CAP_FILES`    | opening, reading, writing and deleting files (`fopen` etc.)   |
+| `CAP_DIRS`     | creating, listing and changing directories                    |
+| `CAP_HEAP`     | dynamic memory (`malloc`, `free`, `realloc`)                  |
+| `CAP_TIME`     | the centisecond clock                                         |
+| `CAP_GRAPHICS` | the framebuffer and the drawing functions of `<graphics.h>`   |
+| `CAP_GPIO`     | the 40-pin header                                             |
+| `CAP_SPAWN`    | running other PODs and BASIC programs                         |
+
+The text after the flags (`"CONSOLE=prints hello"`) is the human-readable reason for each capability, and it is stored in the POD.
+
+To see what a compiled POD declares, use `PODINFO`:
+
+```
+PODINFO "MAIN.POD"
+```
+
+If the `caps :` line says `(none)`, or does not list `CONSOLE`, then the program's output is being discarded.
+
+> **`needs` in a GROW file only checks; it does not declare.** The capabilities always come from the `POD_NEEDS` line in the source. grow's `needs` line is a cross-check: after linking, grow reads the POD's capabilities back and reports an error if the POD uses a capability that `needs` does not list. It does **not** add a missing `POD_NEEDS` for you.
+
+## Quick troubleshooting
+
+| Symptom                                            | Cause                                                        | Fix                                                                         |
+| -------------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------- |
+| `CAT MAIN.C` → `File not found`                    | `CAT` lists *directories*                                    | `VIEW MAIN.C` (or `ED MAIN.C`)                                              |
+| `SHOW MAIN.C` → `Unexpected text after the statement` | `SHOW` is the debugger keyword (`SHOW var`), not a file printer | `VIEW MAIN.C`                                                       |
+| tcc: `crt1.o` not found                            | no `-pod`, so tcc attempted a Unix ELF link                  | add `-pod`                                                                  |
+| tcc: `unresolved reference to 'berry_svc'`         | a `main()` program linked without the start-up shim          | add `/sys/lib/CRT0.O /sys/lib/SOFTFP.O` and `-l CORE`, or build with `grow` |
+| tcc: `unresolved reference to 'setjmp'`, `'printf'`, ... | the C library was not linked                           | add `-l CORE`                                                               |
+| typing the program's name does nothing useful      | bare words only run PODs found in `/sys`                     | `RUN "MAIN.POD"`, or copy the POD into `/sys`                               |
+| the program runs but prints nothing                | no `POD_NEEDS(CAP_CONSOLE, ...)`, so console output is dropped | add `POD_NEEDS(CAP_CONSOLE, "...")` and rebuild; check with `PODINFO`     |
 
 # Under the Hood - Kernel, Drivers and Boot
 
