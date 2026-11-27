@@ -15,6 +15,7 @@
 #include "i2c.h"
 #include "ttf.h"
 #include "gfx.h"
+#include "inet.h"
 #include "basic.h"
 #include "conf.h"
 

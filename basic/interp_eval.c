@@ -1,3 +1,4 @@
+#include "interp_net.h"
 #include "interp_eval.h"
 #include "interp_util.h"
 #include "interp_data.h"
@@ -571,6 +572,10 @@ value_t eval_function(int fn) {
                                   ((long)p[2] << 16) | ((long)p[3] << 24);
                           }
                           result = v_num((double)v); break; }
+        case KW_NETCONNECT: case KW_NETLISTEN: case KW_NETACCEPT: case KW_NETUDP:
+        case KW_NETRECVS: case KW_NETLINES: case KW_NETEOF: case KW_NETAVAIL:
+        case KW_NETPING: case KW_NETRESOLVES: case KW_NETPEERS:
+            result = eval_net_function(fn); break;
         default: err("Syntax error in expression"); break;
     }
     if (!g_err) expect(T_RP);
@@ -666,6 +671,7 @@ value_t prim_base(void) {
             case KW_KEYBOARDS: { lex_next(); const char *c = con_get_keyboard();
                                  int n = 0; while (c[n]) n++;
                                  return str_in_scratch(c, n); }
+            case KW_NETIPS: return eval_net_value(KW_NETIPS);
             case KW_MOUSEX: { int x; lex_next(); con_mouse(&x, 0, 0); return v_num(x); }
             case KW_MOUSEY: { int y; lex_next(); con_mouse(0, &y, 0); return v_num(y); }
             case KW_MOUSEB: { int b; lex_next(); con_mouse(0, 0, &b); return v_num(b); }

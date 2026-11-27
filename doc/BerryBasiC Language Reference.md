@@ -3657,6 +3657,115 @@ A failed read raises `I2C read failed`.
 - A register read is done as a write followed by a separate read (a stop in between), which nearly all devices accept. A tiny number of devices insist on a *repeated start* and won't work this way.
 - A stuck bus can't lock the machine up: each transfer gives up after a short safety timeout and raises an error.
 
+# Networking
+
+The Pi 4's Gigabit Ethernet port is part of the machine like everything else: plug in a cable and, a few seconds after boot, BerryBasiC has an address from your router (DHCP) and can talk to the world. There is nothing to configure and no library to load - a handful of `NET` words open connections, send and receive text, and run servers. A toast in the corner tells you when the network comes up (`Network 192.168.1.42`) and when the cable is pulled.
+
+All the networking words start with `NET`, so none of them takes a name you might want for a variable. A **handle** is a number, like a file channel: `NETCONNECT`, `NETLISTEN`, `NETACCEPT` and `NETUDP` return one, and every other word takes one.
+
+> **Where it works.** On a real Pi 4 everything below works over the Ethernet port (Wi-Fi is not supported). On the desktop builds (`basic_host`, `basic_sdl`) the same programs use your computer's network, so you can develop a networked program on the PC and run it unchanged on the Pi. Under QEMU (`make run`) the machine gets an emulated USB network adapter on QEMU's own private network: it has an address (10.0.2.15), DNS, and a route to the Internet through your PC, and port 2323 on your PC is forwarded to it (`telnet localhost 2323`). Started without that adapter, QEMU still offers `localhost` (127.0.0.1).
+
+## Is the network up? - NETSTAT, NETIP$
+
+`NETSTAT` prints the interface state, MAC address, link speed, address, netmask, gateway and DNS server. `NETIP$` is the machine's address as a string, or `""` while it has none - the easy way for a program to wait for the network:
+
+```basic
+10 IF NETIP$ = "" THEN PRINT "No network yet" : END
+20 PRINT "I am "; NETIP$
+```
+
+## A client - NETCONNECT, NETPRINT, NETLINE$, NETCLOSE
+
+`NETCONNECT(host$, port)` opens a TCP connection. The host is a name (`"example.com"`, looked up by DNS for you) or an address (`"192.168.1.10"`). It waits up to 10 seconds; give a third argument in centiseconds to change that. If the connection cannot be made it raises an error - `Connection refused`, `Unknown host`, `Timed out`, `Host unreachable`, `No network` - which you can catch with `TRY`.
+
+`NETPRINT c, ...` sends its items like `PRINT` (strings as they are, numbers formatted as `PRINT` shows them) and ends the line with CR LF - the line ending nearly every Internet protocol expects. End it with `;` to leave the line open. `NETLINE$(c)` reads one line back, without its CR/LF.
+
+```basic
+10 c = NETCONNECT("example.com", 80)
+20 NETPRINT c, "GET / HTTP/1.0"
+30 NETPRINT c, "Host: example.com"
+40 NETPRINT c, ""
+50 REPEAT
+60   PRINT NETLINE$(c)
+70 UNTIL NETEOF(c)
+80 NETCLOSE c
+```
+
+`NETEOF(c)` becomes `TRUE` once the other end has closed the connection *and* everything it sent has been read. `NETCLOSE c` closes a handle (`NETCLOSE 0` closes them all); `RUN` and `NEW` close whatever the previous run left open.
+
+## Raw data - NETSEND, NETRECV$, NETAVAIL
+
+`NETSEND c, a$ [, ...]` sends exactly the bytes given - no line ending - so it suits binary protocols (`NETSEND c, CHR$(0) + CHR$(255)`). `NETRECV$(c)` returns whatever has arrived, up to 255 characters, as soon as there is something. `NETAVAIL(c)` says how many bytes are waiting right now without waiting at all - handy in a game loop that must not stall:
+
+```basic
+10 IF NETAVAIL(c) > 0 THEN m$ = NETRECV$(c) : PROCshow(m$)
+```
+
+## Waiting and timeouts
+
+By default `NETLINE$` and `NETRECV$` wait until data arrives (or the connection ends). An optional last argument limits the wait, in centiseconds like `INKEY`: `NETLINE$(c, 200)` waits at most two seconds and returns `""` if nothing came; `0` never waits. **Ctrl+C always interrupts** a network wait, exactly as it stops any running program.
+
+## A server - NETLISTEN, NETACCEPT, NETPEER$
+
+`NETLISTEN(port)` starts listening for connections; `NETACCEPT(server)` waits for the next one and returns its handle (with a timeout argument it returns `0` if none came). `NETPEER$(c)` is the other end as `"address:port"`.
+
+```basic
+10 server = NETLISTEN(2323)
+20 PRINT "telnet "; NETIP$; " 2323"
+30 REPEAT
+40   c = NETACCEPT(server)
+50   NETPRINT c, "Hello "; NETPEER$(c); "! Type a line:"
+60   NETPRINT c, "You said: "; NETLINE$(c, 3000)
+70   NETCLOSE c
+80 UNTIL FALSE
+```
+
+While a BASIC program runs, the machine keeps answering pings and keeping connections alive in the background - you do not have to call anything.
+
+## Datagrams - NETUDP, NETSENDTO
+
+UDP sends single messages ("datagrams") without a connection. `NETUDP(port)` opens an endpoint (port `0` picks any free one); `NETSENDTO u, host$, port, data$` sends one datagram; `NETRECV$(u)` receives the next one, and `NETPEER$(u)` tells you who sent it:
+
+```basic
+10 u = NETUDP(5005)
+20 REPEAT
+30   m$ = NETRECV$(u)
+40   p$ = NETPEER$(u) : k = INSTR(p$, ":")
+50   PRINT p$; " says "; m$
+60   NETSENDTO u, LEFT$(p$, k - 1), VAL(MID$(p$, k + 1)), "got it"
+70 UNTIL FALSE
+```
+
+## Names and ping - NETRESOLVE$, NETPING
+
+`NETRESOLVE$(host$)` looks a name up and returns its address (`""` if the name is unknown). `NETPING(host$)` sends an ICMP echo ("ping") and returns the round-trip time in milliseconds, or `-1` if nothing answered within two seconds (a second argument, in centiseconds, changes that).
+
+```basic
+10 PRINT "router: "; NETPING("192.168.1.1"); " ms"
+20 PRINT "example.com is "; NETRESOLVE$("example.com")
+```
+
+## Fixed addresses - NETCONFIG
+
+The address normally comes from DHCP. `NETCONFIG "address/prefix" [, "gateway" [, "dns"]]` sets one by hand instead, and `NETCONFIG DHCP` goes back to automatic:
+
+```basic
+NETCONFIG "192.168.1.50/24", "192.168.1.1", "1.1.1.1"
+NETCONFIG DHCP
+```
+
+## From C
+
+PODs and seeds get the same network through `<net.h>` - an intentionally simple C library (strings for hosts, one int per connection, `net_read_line`, `net_printf`, `net_http_get`), not the Berkeley socket API. See `doc/Networking.md` and the `wget` command (`programs/wget/wget.c`).
+
+## Notes and limits
+
+- IPv4 only; one wired interface. No IPv6, no Wi-Fi, no TLS/HTTPS.
+- Up to 32 open handles, 16 TCP connections (each with 16 KB send and receive buffers) and 8 UDP endpoints at once.
+- `NETRECV$` / `NETLINE$` return at most 255 characters (the BASIC string limit); a longer line arrives in pieces.
+- Datagrams are limited to 1472 bytes (no fragmentation).
+- See the examples in `/EXAMPLES/NETWORK`: `HTTPGET.BAS`, `CHATSRV.BAS`, `NETINFO.BAS`.
+
 # Files and Storage
 
 BerryBasiC provides extensive support for file management, allowing programs and data to be stored directly on the SD card's FAT filesystem. The file system is an essential part of any practical programming environment, and BerryBasiC treats it as a first-class feature rather than an afterthought.
@@ -5207,6 +5316,21 @@ When something goes wrong, BerryBasiC stops the current operation and prints a m
 | `I2C write failed` / `I2C read failed`  | no device acknowledged, or the transfer timed out              |
 | `Too many bytes`                        | an `I2CWRITE` with more than 64 bytes                          |
 
+## Networking
+
+| Message                                   | Usually means                                                        |
+| ----------------------------------------- | -------------------------------------------------------------------- |
+| `No network`                              | no cable, no address yet, or no network interface                    |
+| `Connection refused`                      | nothing is listening on that port                                    |
+| `Unknown host`                            | DNS could not find the name                                          |
+| `Timed out`                               | the other end did not answer in time                                 |
+| `Host unreachable`                        | the address is on your network but nobody has it                     |
+| `Connection reset` / `Connection closed`  | the other end aborted or finished the connection                     |
+| `Port in use`                             | `NETLISTEN` on a port that is already being listened on              |
+| `Too many connections`                    | every handle (32), TCP connection (16) or UDP endpoint (8) is in use |
+| `Bad connection handle` / `Bad port number` | a handle that was never opened (or is closed), or a port outside 0-65535 |
+| `Bad IP address`                          | `NETCONFIG` given something that is not `a.b.c.d[/prefix]`          |
+
 ## Files and storage
 
 | Message                                                                                 | Usually means                              |
@@ -5325,6 +5449,8 @@ Grouped by purpose. Functions are marked *(fn)* and used inside expressions; eve
 **Hardware (GPIO):** `PINMODE` · `PIN` (statement `PIN n,v`; function `PIN(n)` *(fn)*) · `PINS` *(fn)* · `PINSET` · `PINCLR` · `PINWAIT` *(fn)* · mode words `OUTPUT` · `INPUT` · `PULLUP` · `PULLDOWN` · `ALT`
 
 **Hardware (I2C):** `I2CWRITE` · `I2CREAD` · `I2CPROBE` *(fn)*
+
+**Networking:** `NETSTAT` · `NETIP$` *(fn)* · `NETCONFIG` · `NETCONNECT` *(fn)* · `NETLISTEN` *(fn)* · `NETACCEPT` *(fn)* · `NETUDP` *(fn)* · `NETPRINT` · `NETSEND` · `NETSENDTO` · `NETLINE$` *(fn)* · `NETRECV$` *(fn)* · `NETAVAIL` *(fn)* · `NETEOF` *(fn)* · `NETPEER$` *(fn)* · `NETRESOLVE$` *(fn)* · `NETPING` *(fn)* · `NETCLOSE`
 
 **Graphics:** `GCOL` · `PLOT` · `MOVE` · `DRAW` · `CLG` · `POINT` *(fn)* · `LINE` · `RECTANGLE` · `CIRCLE` · `ELLIPSE` · `FILL` · `RGB` *(fn)* · `LINEWIDTH` · `LINEJOIN` (`MITER`/`BEVEL`/`ROUND`) · `LINECAP` (`BUTT`/`ROUND`/`SQUARE`)
 

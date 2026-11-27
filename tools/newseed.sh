@@ -123,7 +123,7 @@ OBJ := $(SRC:.c=.o)
 
 # The shared berry-libc (podlib/src): the same sources a POD links, compiled here
 # with the seed toolchain; --gc-sections keeps only what this seed actually uses.
-RT_SRC := $(addprefix $(LIB)/src/,string.c stdlib.c stdio.c misc.c extra.c graphics.c)
+RT_SRC := $(addprefix $(LIB)/src/,string.c stdlib.c stdio.c misc.c extra.c graphics.c net.c)
 RT_OBJ := $(patsubst $(LIB)/src/%.c,rt_%.o,$(RT_SRC))
 
 # The self-containment gate. A seed runs at whatever address it is loaded to, so

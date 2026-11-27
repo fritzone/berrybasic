@@ -5,13 +5,15 @@ OBJCOPY = $(CROSS)objcopy
 
 # Source layout (modular):
 #   kernel/   - boot, CPU/MMU, mailbox, UART, core kernel
-#   drivers/  - SD, FAT, PCIe, xHCI, USB HID, graphics, fonts, logo
+#   drivers/  - SD, FAT, PCIe, xHCI, USB HID, graphics, fonts, logo, GENET Ethernet
+#   net/      - the IPv4 stack (ARP, ICMP, UDP, TCP, DHCP, DNS) over drivers/eth.c
 #   basic/    - the BASIC interpreter (shared by target and host)
 #   seed/     - native "seed" extension API, backends, runtime, examples
 #   include/  - shared platform contracts (console.h, storage.h)
 #   host/     - host (Linux) backends for the native test build
 KERNEL_DIR  = kernel
 DRIVERS_DIR = drivers
+NET_DIR     = net
 BASIC_DIR   = basic
 SEED_DIR    = seed
 INCLUDE_DIR = include
@@ -26,7 +28,7 @@ BUILD_DIR   = build
 # -I$(BUILD_DIR) is FIRST so the generated headers there are found: conf.h and
 # buildconfig.h live ONLY in build/ (no committed copy), so configuring writes
 # only into build/ and never dirties the tracked source.
-INCLUDES = -I$(BUILD_DIR) -I$(INCLUDE_DIR) -I$(KERNEL_DIR) -I$(DRIVERS_DIR) -I$(BASIC_DIR) -I$(SEED_DIR) \
+INCLUDES = -I$(BUILD_DIR) -I$(INCLUDE_DIR) -I$(KERNEL_DIR) -I$(DRIVERS_DIR) -I$(NET_DIR) -I$(BASIC_DIR) -I$(SEED_DIR) \
            -idirafter podlib/include
 
 # -mstrict-align: the MMU is disabled early, so all memory is treated as Device
@@ -49,7 +51,7 @@ FONT_DATA = $(BUILD_DIR)/font_data.c
 
 # Target image = kernel + drivers + the interpreter + the seed target backend.
 # (drivers/font_data.c no longer exists; the glyph table is $(FONT_DATA) in build/.)
-TGT_C = $(wildcard $(KERNEL_DIR)/*.c) $(wildcard $(DRIVERS_DIR)/*.c) \
+TGT_C = $(wildcard $(KERNEL_DIR)/*.c) $(wildcard $(DRIVERS_DIR)/*.c) $(wildcard $(NET_DIR)/*.c) \
         $(BASIC_DIR)/basic.c $(wildcard $(BASIC_DIR)/interp_*.c) \
         $(SEED_DIR)/seed_target.c
 TGT_S = $(wildcard $(KERNEL_DIR)/*.S)
@@ -69,7 +71,7 @@ OBJ = $(addprefix $(BUILD_DIR)/,$(notdir $(TGT_C:.c=.o) $(TGT_S:.S=.o))) $(BUILD
 CONF_H = $(BUILD_DIR)/conf.h
 
 # Let pattern rules find each source in its directory.
-vpath %.c $(KERNEL_DIR) $(DRIVERS_DIR) $(BASIC_DIR) $(SEED_DIR)
+vpath %.c $(KERNEL_DIR) $(DRIVERS_DIR) $(NET_DIR) $(BASIC_DIR) $(SEED_DIR)
 vpath %.S $(KERNEL_DIR)
 
 ELF    = $(BUILD_DIR)/kernel.elf
@@ -185,9 +187,15 @@ sdimage: $(KERNEL) seeds pods doom
 flash: sdimage
 	tools/flashsd.sh
 
+# Networking under QEMU: GENET is not modelled, so a USB CDC-ECM adapter
+# (usb-net) on QEMU's user-mode network gives the machine DHCP (10.0.2.15), DNS
+# and NAT to the Internet. Port 2323 on this PC is forwarded to the guest's 2323
+# (telnet localhost 2323 reaches /EXAMPLES/NETWORK/CHATSRV.BAS).
+QEMU_NET = -device usb-net,netdev=net0 -netdev user,id=net0,hostfwd=tcp::2323-:2323
+
 run: $(KERNEL) $(SDIMG)
 	qemu-system-aarch64 -M raspi4b -m 2G -kernel $(KERNEL) \
-	    -serial stdio -display gtk -device usb-kbd -device usb-mouse \
+	    -serial stdio -display gtk -device usb-kbd -device usb-mouse $(QEMU_NET) \
 	    -drive file=berrybasic-sd.img,if=sd,format=raw
 
 # Native build of the interpreter for fast testing/debugging on the host.
@@ -200,10 +208,35 @@ HOST_SRC    = $(BASIC_DIR)/basic.c $(wildcard $(BASIC_DIR)/interp_*.c) \
               $(HOST_DIR)/console_host.c $(HOST_DIR)/cp437.c $(HOST_DIR)/storage_host.c \
               $(SEED_DIR)/seed_host.c $(HOST_DIR)/image_host.c $(HOST_DIR)/sound_host.c \
               $(HOST_DIR)/gpio_host.c $(HOST_DIR)/i2c_host.c $(HOST_DIR)/ttf_host.c $(HOST_DIR)/gfx_host.c \
-              $(DRIVERS_DIR)/usb_hid.c $(HOST_DIR)/main.c
+              $(HOST_DIR)/inet_host.c $(DRIVERS_DIR)/usb_hid.c $(HOST_DIR)/main.c
 
 host: $(CONF_H) $(HOST_SRC) | $(BUILD_DIR)
 	$(HOSTCC) -Wall -g $(HOST_INC) -o $(HOST_BIN) $(HOST_SRC) -lm
+
+# Desktop build with real text + graphics in an SDL2 window (needs libsdl2-dev).
+# It runs the Pi's own console (drivers/term.c: terminal, VDU, BBC graphics,
+# sprites, pointer) and graphics driver over a memory framebuffer, with the same
+# resolution, font and keyboard layout as the configured kernel - so what you
+# write here looks the same on the Pi. Only the platform layer is the host's
+# (host/sdl_host.c); storage is the current directory, sound is silent, and
+# seeds/PODs (AArch64 code) are refused, as in `host`.
+#   make sdl && ./build/basic_sdl
+SDL_BIN  = $(BUILD_DIR)/basic_sdl
+SDL_SRC  = $(BASIC_DIR)/basic.c $(wildcard $(BASIC_DIR)/interp_*.c) \
+           $(DRIVERS_DIR)/term.c $(DRIVERS_DIR)/graphics.c $(DRIVERS_DIR)/font.c \
+           $(DRIVERS_DIR)/logo_data.c $(DRIVERS_DIR)/usb_hid.c $(FONT_DATA) \
+           $(HOST_DIR)/storage_host.c $(SEED_DIR)/seed_host.c $(HOST_DIR)/image_host.c \
+           $(HOST_DIR)/sound_host.c $(HOST_DIR)/gpio_host.c $(HOST_DIR)/i2c_host.c \
+           $(HOST_DIR)/ttf_host.c $(HOST_DIR)/inet_host.c $(HOST_DIR)/sdl_host.c
+SDL_HDR  = $(wildcard $(DRIVERS_DIR)/*.h) $(wildcard $(BASIC_DIR)/*.h) $(wildcard $(INCLUDE_DIR)/*.h)
+SDL_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
+SDL_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null)
+
+sdl: $(SDL_BIN)
+
+$(SDL_BIN): $(CONF_H) $(BUILD_DIR)/buildconfig.h $(SDL_SRC) $(SDL_HDR) | $(BUILD_DIR)
+	@pkg-config --exists sdl2 || { echo "SDL2 not found: sudo apt install libsdl2-dev"; exit 1; }
+	$(HOSTCC) -Wall -O2 -g $(HOST_INC) $(SDL_CFLAGS) -o $@ $(SDL_SRC) $(SDL_LIBS) -lm -lpthread
 
 # Unit tests (Catch2) for the interpreter, configured by basic/CMakeLists.txt.
 #   make test        build + run the test suite
@@ -243,7 +276,7 @@ SEED_CFLAGS = -O2 -ffreestanding -nostdlib -fno-builtin -mcpu=cortex-a72 -mstric
 # now also compiled (with the seed toolchain) into each seed; --gc-sections drops
 # whatever a given seed doesn't use. crt0/setjmp are POD-only (a seed enters via
 # SEED_EXPORT, not main), so they are not in this list.
-SEED_RT_SRC = $(addprefix podlib/src/,string.c stdlib.c stdio.c misc.c extra.c graphics.c math.c time.c)
+SEED_RT_SRC = $(addprefix podlib/src/,string.c stdlib.c stdio.c misc.c extra.c graphics.c math.c time.c net.c)
 SEED_RT_OBJ = $(patsubst podlib/src/%.c,$(BUILD_DIR)/seeds/rt_%.o,$(SEED_RT_SRC))
 
 # The self-containment gate. A seed is copied to whatever address a slot happens
@@ -315,6 +348,7 @@ MATH_SRC    = examples/pods/imath.c
 MATH_OBJ    = $(BUILD_DIR)/lib/imath.o
 MATH_PKT    = $(BUILD_DIR)/lib/MATH.PKT
 GFX_PKT     = $(BUILD_DIR)/lib/GFX.PKT
+NET_PKT     = $(BUILD_DIR)/lib/NET.PKT
 # CORE.PKT is the pod-libc (stdio/stdlib/string/math128...) as a packet; crt0.o
 # is the entry shim, shipped standalone so a main()-based POD can force it in.
 # lib-arm64 (128-bit soft-float) is NOT a CORE.PKT member: the on-machine packet
@@ -333,7 +367,7 @@ PODLIB_CC   = $(POD_TCC) -B$(TCC_DIR) -nostdinc -Ipodlib/include -I$(TCC_DIR)/in
 # soft-float (lib-arm64) packs cleanly as a member here, pulled only by seeds
 # that format floating point.
 SEEDCORE_CC  = $(POD_TCC) -B$(TCC_DIR) -seed -c -DBERRY_SEED -nostdinc -Ipodlib/include -I$(TCC_DIR)/include
-SEEDCORE_OBJ = $(addprefix $(BUILD_DIR)/lib/sc_,string.o stdlib.o stdio.o misc.o extra.o graphics.o setjmp.o lib-arm64.o math.o time.o)
+SEEDCORE_OBJ = $(addprefix $(BUILD_DIR)/lib/sc_,string.o stdlib.o stdio.o misc.o extra.o graphics.o setjmp.o lib-arm64.o math.o time.o net.o)
 SEEDCORE_PKT = $(BUILD_DIR)/lib/SEEDCORE.PKT
 
 # Native applications: each is a program in programs/<dir>/<dir>.c that installs
@@ -343,13 +377,13 @@ SEEDCORE_PKT = $(BUILD_DIR)/lib/SEEDCORE.PKT
 # programs/<name>/<name>.c and add it here. A command name must not be a BASIC
 # keyword (keywords win over /sys commands), so `edit` -> ED.POD (EDIT is a
 # keyword) and the file printer is VIEW, not SHOW (the debugger's SHOW var).
-APP_LIST = edit:ED grow:GROW view:VIEW echo:ECHO:bare seedrun:SEEDRUN debug:DEBUG help:HELP helpview:HVIEW
+APP_LIST = edit:ED grow:GROW view:VIEW echo:ECHO:bare seedrun:SEEDRUN debug:DEBUG help:HELP helpview:HVIEW wget:WGET ping:PING
 app_dir  = $(word 1,$(subst :, ,$(1)))
 app_pod  = $(word 2,$(subst :, ,$(1)))
 app_bare = $(word 3,$(subst :, ,$(1)))
 APP_OUT  = $(foreach a,$(APP_LIST),$(BUILD_DIR)/sys/$(call app_pod,$(a)).POD)
 
-pods: $(POD_OUT) $(SUM_POD) $(APP_OUT) $(TCC_POD) $(MATH_PKT) $(GFX_PKT) $(CORE_PKT) $(CRT0_OBJ) $(SOFTFP_OBJ) $(SEEDCORE_PKT)
+pods: $(POD_OUT) $(SUM_POD) $(APP_OUT) $(TCC_POD) $(MATH_PKT) $(GFX_PKT) $(NET_PKT) $(CORE_PKT) $(CRT0_OBJ) $(SOFTFP_OBJ) $(SEEDCORE_PKT)
 
 # The `sum` example command (a bare pod_main) installs to /SYS.
 $(SUM_POD): examples/pods/sum.c $(TCC_SVC_HDR) $(POD_TCC) | $(BUILD_DIR)
@@ -412,6 +446,14 @@ $(GFX_PKT): podlib/src/graphics.c podlib/include/graphics.h $(TCC_DIR)/include/p
 	$(POD_TCC) -B$(TCC_DIR) -nostdinc -Ipodlib/include -I$(TCC_DIR)/include -c $< -o $(BUILD_DIR)/lib/graphics.o
 	$(POD_TCC) -pkt $@ $(BUILD_DIR)/lib/graphics.o
 
+# The easy networking library (<net.h>): one member (net.o) in NET.PKT. Its
+# .pod.desc declares CAP_NET, so only a POD that links it (`-l NET`, or grow's
+# `use NET`) gains network access - never every pod-libc program.
+$(NET_PKT): podlib/src/net.c podlib/include/net.h $(TCC_DIR)/include/pod.h $(POD_TCC)
+	@mkdir -p $(BUILD_DIR)/lib
+	$(POD_TCC) -B$(TCC_DIR) -nostdinc -Ipodlib/include -I$(TCC_DIR)/include -c $< -o $(BUILD_DIR)/lib/net.o
+	$(POD_TCC) -pkt $@ $(BUILD_DIR)/lib/net.o
+
 # The self-hosted compiler: tools/buildtcc.sh compiles tinycc + the pod-libc and
 # links them with `arm64-tcc -pod`. Rebuilt when the pod-libc or the wrapper changes.
 $(TCC_POD): $(POD_TCC) tools/buildtcc.sh $(TCC_DIR)/tcc_pod.c \
@@ -435,4 +477,4 @@ $(BUILD_DIR)/pods/%.POD: $(TCC_DIR)/examples/pod_%.c $(TCC_DIR)/include/pod.h $(
 	$(POD_TCC) -B$(TCC_DIR) -pod $< -o $@
 	@echo "  built pod $@"
 
-.PHONY: all clean config newseed sdcard sdimage flash run host seeds pods doom test coverage
+.PHONY: all clean config newseed sdcard sdimage flash run host sdl seeds pods doom test coverage

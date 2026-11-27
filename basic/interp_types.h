@@ -133,6 +133,9 @@ enum {
     KW_DICTSET, KW_DICTDEL,                           // dictionary statements
     KW_PUSH, KW_LISTSET, KW_LISTINS, KW_LISTDEL,      // list statements
     KW_TREESET, KW_TREEDEL,                           // tree statements
+    KW_NETSEND, KW_NETPRINT, KW_NETCLOSE, KW_NETSENDTO, // networking statements
+    KW_NETSTAT, KW_NETCONFIG,
+    KW_NETIPS,                                        // NETIP$ : our address (parenless)
     // Functions from the "standard library"
     KW_ABS, KW_INT, KW_SGN, KW_SQR, KW_SIN, KW_COS, KW_TAN, KW_ATN,
     KW_LOG, KW_EXP, KW_DEG, KW_RAD, KW_ACS, KW_ASN,
@@ -163,7 +166,10 @@ enum {
     KW_I2CPROBE,                                      // I2CPROBE(addr) -> device present?
     KW_HEXS, KW_BINS, KW_FORMATS,                     // formatted / multi-base output
     KW_LOADFONT, KW_TEXTWIDTH,                         // LOADFONT("f")->handle ; TEXTWIDTH(s$)->pixels
-    KW__FIRST_FUNC = KW_ABS, KW__LAST_FUNC = KW_TEXTWIDTH,
+    KW_NETCONNECT, KW_NETLISTEN, KW_NETACCEPT, KW_NETUDP,   // networking: open -> handle
+    KW_NETRECVS, KW_NETLINES, KW_NETEOF, KW_NETAVAIL,       // read / state of a handle
+    KW_NETPING, KW_NETRESOLVES, KW_NETPEERS,                // ping, DNS, remote end
+    KW__FIRST_FUNC = KW_ABS, KW__LAST_FUNC = KW_NETPEERS,
     KW_TAB, KW_SPC, KW_USING                          // PRINT-only modifiers
 };
 

@@ -794,6 +794,14 @@ const BerryServices g_svc = {
     .dbg_line_count = dbg_svc_line_count, .dbg_line_at = dbg_svc_line_at,
     .dbg_run = dbg_svc_run,
     .screen_save = svc_screen_save, .screen_restore = svc_screen_restore,
+    // v27: networking - straight onto the platform's IP layer (include/inet.h),
+    // whose signatures are the service signatures (inet_ip is unsigned int).
+    .net_state = inet_config, .net_wait_up = inet_wait_up, .net_resolve = inet_resolve, .net_ping = inet_ping,
+    .net_connect = inet_tcp_connect, .net_listen = inet_tcp_listen,
+    .net_accept = inet_tcp_accept, .net_udp_open = inet_udp_open,
+    .net_send = inet_send, .net_recv = inet_recv, .net_recv_line = inet_recv_line,
+    .net_udp_send = inet_udp_send, .net_udp_recv = inet_udp_recv,
+    .net_avail = inet_avail, .net_peer = inet_peer, .net_close = inet_close,
 };
 
 // Parse "handle [, arg ...]" (tok at the handle, stops on the first non-comma

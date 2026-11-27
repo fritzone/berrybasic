@@ -83,6 +83,7 @@ int  con_inkey(int cs) { (void)cs; return -1; }
 int  con_pos(void) { return 0; }
 int  con_vpos(void) { return 0; }
 int  con_rows(void) { return 0; }       // never page in tests
+int  con_canonical_mode(int on) { (void)on; return 0; }   // no terminal in tests
 int  con_cols(void) { return 0; }       // unknown in tests
 void con_clip_set(const char *d, int n) { (void)d; (void)n; }
 int  con_clip_len(void) { return 0; }

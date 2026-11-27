@@ -1,3 +1,4 @@
+#include "interp_net.h"
 #include "interp_control.h"
 #include "interp_util.h"
 #include "interp_data.h"
@@ -306,12 +307,19 @@ void exec_statement(void) {
                            }
                            if (tok != T_EOL && tok != T_COLON) { pod_run_program(); return; }
                            clear_vars();
+                           net_reset();            // connections of the last run
                            run_program(0, 0); tok = T_EOL; return;
             case KW_PODLOAD:  stmt_podload();  return;
             case KW_PODFREE:  stmt_podfree();  return;
             case KW_PODINFO:  stmt_podinfo();  return;
             case KW_MOUSE:    stmt_mouse();    return;
             case KW_BPUT:     stmt_bput();     return;
+            case KW_NETSEND:   stmt_netsend();   return;
+            case KW_NETPRINT:  stmt_netprint();  return;
+            case KW_NETCLOSE:  stmt_netclose();  return;
+            case KW_NETSENDTO: stmt_netsendto(); return;
+            case KW_NETSTAT:   stmt_netstat();   return;
+            case KW_NETCONFIG: stmt_netconfig(); return;
             case KW_CLOSE:    stmt_close();    return;
             case KW_PTR: {                             // PTR# ch = expr : set file pointer
                 lex_next();                            // consume PTR
@@ -328,7 +336,7 @@ void exec_statement(void) {
             case KW_RENUMBER: stmt_renumber(); return;
             case KW_AUTO:     stmt_auto();     return;
             case KW_EDIT:     stmt_edit();     return;
-            case KW_NEW:   lex_next(); prog_n = 0; clear_vars();
+            case KW_NEW:   lex_next(); prog_n = 0; clear_vars(); net_reset();
                            seed_recs_reset();
                            pod_reset();
                            dbg_reset();            // a different program: forget breakpoints
@@ -351,6 +359,22 @@ void exec_statement(void) {
             char cmd[NAME_LEN + 1]; s_copy(cmd, tok_var, sizeof cmd);
             if (sys_try_command(cmd, tail)) { tok = T_EOL; return; }
             if (g_err) return;
+            // Not a /sys command, and not shaped like an assignment either (word =,
+            // word(...) =, word.field =, word?n = / word!n =): say what is missing
+            // instead of the parser's "Expected '='".
+            if (*q != '(' && *q != '.' && *q != '?' && *q != '!') {
+                char m[ERRMSG_MAX];
+                int n = 0;
+                const char *a = "No such command: ", *b = " (no /SYS/", *c = ".POD)";
+                while (*a && n < ERRMSG_MAX - 1) m[n++] = *a++;
+                for (int i = 0; cmd[i] && n < ERRMSG_MAX - 1; i++) m[n++] = cmd[i];
+                while (*b && n < ERRMSG_MAX - 1) m[n++] = *b++;
+                for (int i = 0; cmd[i] && n < ERRMSG_MAX - 1; i++) m[n++] = cmd[i];
+                while (*c && n < ERRMSG_MAX - 1) m[n++] = *c++;
+                m[n] = 0;
+                err(m);
+                return;
+            }
         }
         stmt_let(0); return;                      // implicit assignment
     }
@@ -425,6 +449,7 @@ void dispatch_handler(const char *name) {
 // statement/line boundaries from the run loops. `in_event` blocks re-entry so a
 // handler can't itself be interrupted by another event.
 void poll_events(void) {
+    net_service();                     // keep the IP stack serviced (pings, TCP timers)
     if (in_event || g_err || g_stop || dbg_in_hook) return;  // never fire events mid-stop
     // Ctrl+C stops a running program (the universal "interrupt"). Drain the
     // keyboard so a stray key can't hide a following Ctrl+C; any other key is

@@ -1,6 +1,8 @@
 #include <stdint.h>
 #include "usb_kbd.h"
 #include "usb_hid.h"
+#include "usb_net.h"
+#include "dwc2.h"
 #include "uart.h"
 #include "mailbox.h"
 
@@ -201,6 +203,46 @@ static int ctrl_xfer(int devaddr, int mps, int lowspeed,
     return 0;
 }
 
+// --- exported primitives (dwc2.h) for the other class drivers on this port ---
+int dwc2_ctrl(int devaddr, int mps, int lowspeed, uint8_t bmReqType, uint8_t bReq,
+              uint16_t wVal, uint16_t wIdx, uint16_t wLen, void *data) {
+    return ctrl_xfer(devaddr, mps, lowspeed, bmReqType, bReq, wVal, wIdx, wLen, data);
+}
+
+void dwc2_chan_start(int ch, int devaddr, int ep, int dir_in, int type, int mps,
+                     int pid, void *buf, int len, int lowspeed) {
+    HCSPLT(ch)   = 0;
+    HCINT(ch)    = 0xFFFFFFFFu;
+    HCINTMSK(ch) = 0;
+    HCDMA(ch)    = (uint32_t)(uintptr_t)buf;
+    int pkts = (len > 0) ? ((len + mps - 1) / mps) : 1;
+    HCTSIZ(ch) = ((uint32_t)pid << 29) | ((uint32_t)pkts << 19) | (uint32_t)len;
+    HCCHAR(ch) = ((uint32_t)(devaddr & 0x7F) << 22) | ((uint32_t)(ep & 0xF) << 11) |
+                 ((uint32_t)(dir_in & 1) << 15) | ((uint32_t)(type & 3) << 18) |
+                 (1u << 20) | (lowspeed ? (1u << 17) : 0) | (uint32_t)(mps & 0x7FF) |
+                 (1u << 31);
+}
+
+int dwc2_chan_poll(int ch, int *left) {
+    uint32_t intr = HCINT(ch);
+    if (!(intr & HCINT_CHHLTD)) return 0;            // a NAK alone: still retrying
+    HCINT(ch) = intr;
+    if (intr & HCINT_XFERCOMPL) {
+        if (left) *left = (int)(HCTSIZ(ch) & 0x7FFFF);   // XferSize counts down as bytes move
+        return 1;
+    }
+    if (intr & HCINT_STALL)   return -2;
+    if (intr & HCINT_XACTERR) return -3;
+    return -1;
+}
+
+void dwc2_chan_abort(int ch) {
+    if (!(HCCHAR(ch) & (1u << 31))) return;
+    HCCHAR(ch) |= (1u << 30) | (1u << 31);            // ChDis + ChEna: halt it
+    for (uint32_t w = 0; !(HCINT(ch) & HCINT_CHHLTD) && w < 1000000; w++);
+    HCINT(ch) = 0xFFFFFFFFu;
+}
+
 // ---------------------------------------------------------------------------
 // USB descriptor structures
 // ---------------------------------------------------------------------------
@@ -308,6 +350,15 @@ static int setup_hid(int new_addr, int ep0_mps, int lowspeed) {
 
     usb_dev_desc_t *dd = (usb_dev_desc_t *)ctrl_buf;
     ep0_mps = dd->bMaxPacketSize0;
+    // A communications-class device (a USB Ethernet adapter, e.g. QEMU's
+    // usb-net) goes to the network driver instead.
+    if (dd->bDeviceClass == 2) {
+        int nconf = dd->bNumConfigurations;
+        r = ctrl_xfer(0, ep0_mps, lowspeed, 0x00, 5, new_addr, 0, 0, 0);
+        if (r < 0) { uart_puts("[USB] net SET_ADDRESS failed\n"); return -2; }
+        usleep(5000);
+        return usbnet_attach(new_addr, ep0_mps, lowspeed, nconf) == 0 ? 3 : -7;
+    }
     uart_hex("[USB] hid VID: ", dd->idVendor);
     uart_hex("[USB] hid PID: ", dd->idProduct);
     uart_dec("[USB] hid ep0 mps: ", ep0_mps);
@@ -477,10 +528,10 @@ static int enumerate_hub(int hub_devaddr, int hub_ep0_mps) {
         // Device is now at addr 0 on this port; give it the next free address.
         r = setup_hid(next_addr, 8, lowspeed);
         if (r > 0) { next_addr++; found++; }
-        else uart_puts("[HUB] not a HID device on this port, continuing\n");
+        else uart_puts("[HUB] no usable device on this port, continuing\n");
     }
 
-    uart_dec("[HUB] HID devices configured: ", found);
+    uart_dec("[HUB] devices configured: ", found);
     return found > 0 ? 0 : -3;
 }
 
@@ -580,8 +631,8 @@ int usb_kbd_init(void) {
     if (dev_class == 9) {
         // USB hub — enumerate it, then find the keyboard/mouse behind it.
         enumerate_hub(1, ep0_mps);
-    } else if (dev_class == 3) {
-        // HID device directly on the root port — configure it (kbd or mouse).
+    } else if (dev_class == 3 || dev_class == 2) {
+        // HID device (or a USB network adapter) directly on the root port.
         setup_hid(1, ep0_mps, 0);
     } else {
         uart_puts("[USB] unknown device class, trying as HID\n");

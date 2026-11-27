@@ -65,6 +65,12 @@ static int help_load(const char *topic, char *buf, int bufsz)
     char path[96];
     help_path(topic, path, sizeof path);
     FILE *f = fopen(path, "r");
+    /* The NET... keyword family shares one page: help NETCONNECT -> NET. */
+    if (!f && help_upper((unsigned char)topic[0]) == 'N' && help_upper((unsigned char)topic[1]) == 'E'
+           && help_upper((unsigned char)topic[2]) == 'T') {
+        help_path("NET", path, sizeof path);
+        f = fopen(path, "r");
+    }
     if (!f) return -1;
     int n = (int)fread(buf, 1, bufsz - 1, f);
     fclose(f);

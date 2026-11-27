@@ -117,6 +117,20 @@ void basic_init(void) {
     seed_scan_keywords();   // register language keywords from /seed (SEED_KEYWORD seeds)
 }
 
+// A program to LOAD and RUN as soon as the REPL starts (see basic_autorun).
+static char g_autorun[64];
+
+int basic_autorun(const char *file) {
+    int n = 0;
+    if (!file) { g_autorun[0] = 0; return 1; }
+    for (; file[n]; n++) {
+        if (n >= (int)sizeof g_autorun - 1 || file[n] == '"') return 0;   // no room / unquotable
+        g_autorun[n] = file[n];
+    }
+    g_autorun[n] = 0;
+    return 1;
+}
+
 void basic_repl(void) {
     static char line[LINE_LEN];
     // Boot logo (target/QEMU only). When it shows the logo it prints the banner
@@ -124,6 +138,22 @@ void basic_repl(void) {
     if (!con_splash(COPYRIGHT_MESSAGE))
     {
         con_puts(COPYRIGHT_MESSAGE"\n\n");
+    }
+    // Startup program: exactly as if LOAD "file" and then RUN had been typed.
+    // When it ends (or fails to load) we fall through to the prompt as usual.
+    if (g_autorun[0]) {
+        s_copy(line, "LOAD \"", LINE_LEN);
+        int k = 6;
+        for (int i = 0; g_autorun[i] && k < LINE_LEN - 2; i++) line[k++] = g_autorun[i];
+        line[k++] = '"'; line[k] = 0;
+        g_autorun[0] = 0;
+        g_err = 0; g_stop = 0;
+        process_line(line);
+        if (!g_err) {
+            s_copy(line, "RUN", LINE_LEN);
+            g_err = 0; g_stop = 0;
+            process_line(line);
+        }
     }
     for (;;) {
         const char *prompt = ">";                // BBC BASIC prompt

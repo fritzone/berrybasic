@@ -1,3 +1,4 @@
+#include "interp_net.h"
 #include "interp_pod.h"
 #include "interp_util.h"
 #include "interp_data.h"
@@ -137,6 +138,26 @@ int  pod_dn_dbg_varat(int a, char *b, int c, int *d, int *e) { (void)a; if (b &&
 int  pod_dn_dbg_frame(int a, char *b, int c, int *d)    { (void)a; if (b && c > 0) b[0] = 0; if (d) *d = 0; return -1; }
 int  pod_dn_dbg_lineat(int a, int *b, char *c, int d)   { (void)a; if (b) *b = 0; if (c && d > 0) c[0] = 0; return -1; }
 
+// --- refusal stubs for the networking surface (ABI v27, ungranted CAP_NET) ---
+static int pod_dn_nstate(unsigned *a, unsigned *b, unsigned *c, unsigned *d) {
+    if (a) *a = 0;
+    if (b) *b = 0;
+    if (c) *c = 0;
+    if (d) *d = 0;
+    return INET_ST_NONIC;
+}
+static int pod_dn_nres(const char *a, unsigned *b, int c) { (void)a; (void)c; if (b) *b = 0; return INET_ERR_NONET; }
+static int pod_dn_nui(unsigned a, int b)                 { (void)a; (void)b; return INET_ERR_NONET; }
+static int pod_dn_nuii(unsigned a, int b, int c)         { (void)a; (void)b; (void)c; return INET_ERR_NONET; }
+static int pod_dn_ni(int a)                              { (void)a; return INET_ERR_NONET; }
+static int pod_dn_nii(int a, int b)                      { (void)a; (void)b; return INET_ERR_NONET; }
+static int pod_dn_nsend(int a, const void *b, int c, int d) { (void)a; (void)b; (void)c; (void)d; return INET_ERR_NONET; }
+static int pod_dn_nrecv(int a, void *b, int c, int d)    { (void)a; (void)b; (void)c; (void)d; return INET_ERR_NONET; }
+static int pod_dn_nline(int a, char *b, int c, int d)    { (void)a; (void)c; (void)d; if (b && c > 0) b[0] = 0; return INET_ERR_NONET; }
+static int pod_dn_nusend(int a, unsigned b, int c, const void *d, int e) { (void)a; (void)b; (void)c; (void)d; (void)e; return INET_ERR_NONET; }
+static int pod_dn_nurecv(int a, void *b, int c, unsigned *d, int *e, int f) { (void)a; (void)b; (void)c; (void)f; if (d) *d = 0; if (e) *e = 0; return INET_ERR_NONET; }
+static int pod_dn_npeer(int a, unsigned *b, int *c)      { (void)a; if (b) *b = 0; if (c) *c = 0; return INET_ERR_NONET; }
+
 // Fill a services table: every slot a refusal stub, then the granted groups
 // overwritten with the real service callbacks (defined in interp_seed.inc).
 void pod_build_svc(BerryServices *s, uint64_t caps) {
@@ -201,6 +222,13 @@ void pod_build_svc(BerryServices *s, uint64_t caps) {
     s->dbg_stack_depth = pod_dn_geti; s->dbg_stack_frame = pod_dn_dbg_frame;
     s->dbg_line_count = pod_dn_geti; s->dbg_line_at = pod_dn_dbg_lineat;
     s->dbg_run = pod_dn_dbg_s;
+    // v27 networking defaults: refusals until CAP_NET grants the real ones.
+    s->net_state = pod_dn_nstate; s->net_wait_up = pod_dn_ni; s->net_resolve = pod_dn_nres; s->net_ping = pod_dn_nui;
+    s->net_connect = pod_dn_nuii; s->net_listen = pod_dn_ni; s->net_accept = pod_dn_nii;
+    s->net_udp_open = pod_dn_ni; s->net_send = pod_dn_nsend; s->net_recv = pod_dn_nrecv;
+    s->net_recv_line = pod_dn_nline; s->net_udp_send = pod_dn_nusend;
+    s->net_udp_recv = pod_dn_nurecv; s->net_avail = pod_dn_ni; s->net_peer = pod_dn_npeer;
+    s->net_close = pod_dn_ni;
 
     if (caps & POD_CAP_CONSOLE) {
         s->puts = svc_puts; s->putc = svc_putc; s->getkey = svc_getkey; s->inkey = svc_inkey;
@@ -255,6 +283,14 @@ void pod_build_svc(BerryServices *s, uint64_t caps) {
         s->getcwd = svc_getcwd; s->chdir = svc_chdir;
     }
     if (caps & POD_CAP_KEYWORD) s->set_return_str = svc_set_return_str;
+    if (caps & POD_CAP_NET) {
+        s->net_state = inet_config; s->net_wait_up = inet_wait_up; s->net_resolve = inet_resolve; s->net_ping = inet_ping;
+        s->net_connect = inet_tcp_connect; s->net_listen = inet_tcp_listen;
+        s->net_accept = inet_tcp_accept; s->net_udp_open = inet_udp_open;
+        s->net_send = inet_send; s->net_recv = inet_recv; s->net_recv_line = inet_recv_line;
+        s->net_udp_send = inet_udp_send; s->net_udp_recv = inet_udp_recv;
+        s->net_avail = inet_avail; s->net_peer = inet_peer; s->net_close = inet_close;
+    }
     if (caps & POD_CAP_DEBUG) {
         s->dbg_attach = dbg_svc_attach; s->dbg_detach = dbg_svc_detach;
         s->dbg_break_line = dbg_svc_break_line; s->dbg_break_proc = dbg_svc_break_proc;
@@ -491,7 +527,10 @@ void pod_exec_program(pod_image_t *im, int argc, const char *const *argv) {
     pod_slots[si].used = 1; pod_slots[si].resident = 0;
     unsigned char *base = pod_instantiate(si, im);
     int status = 0;
+    net_arm_abort();                                     // Ctrl+C interrupts its network waits
+    unsigned net_mark = inet_mark();                     // connections it leaves open...
     int rc = pod_run_main(base + im->entry_off, &pod_slots[si].svc, argc, argv, &status);
+    inet_close_since(net_mark);                          // ...are closed when it exits
     pod_slots[si].used = 0;                              // program PODs are transient
     if (rc != 0) { err("PODs run on the Pi, not the host build"); return; }
     g_pod_status = (double)status;
@@ -514,7 +553,10 @@ int pod_spawn(const char *path, int argc, const char *const *argv) {
     pod_slots[si].used = 1; pod_slots[si].resident = 0;
     unsigned char *base = pod_instantiate(si, &im);
     int status = 0;
+    net_arm_abort();                                     // Ctrl+C interrupts its network waits
+    unsigned net_mark = inet_mark();
     int rc = pod_run_main(base + im.entry_off, &pod_slots[si].svc, argc, argv, &status);
+    inet_close_since(net_mark);
     pod_slots[si].used = 0;
     g_err = saved_err;
     return rc != 0 ? -4 : status;

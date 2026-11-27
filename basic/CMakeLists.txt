@@ -47,6 +47,7 @@ add_executable(unit_tests
   ${REPO}/host/i2c_host.c
   ${REPO}/host/ttf_host.c
   ${REPO}/host/gfx_host.c
+  ${REPO}/host/inet_host.c
   ${REPO}/drivers/usb_hid.c
 )
 # Absolute path to a bundled TTF so the font tests don't depend on the CWD.

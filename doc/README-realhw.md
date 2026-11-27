@@ -129,6 +129,47 @@ console** always works as a fallback terminal.
 > where it stopped. The PCIe outbound window is mapped at CPU `0x6_00000000`,
 > which is why the MMU now uses a 39-bit VA (`mmu.c`, `T0SZ=25`).
 
+## Ethernet and networking
+
+The onboard Gigabit port is the BCM2711's **GENET v5** MAC (`0xFD580000`) with
+a **BCM54213PE** PHY at MDIO address 1. `drivers/genet.c` is a polled driver
+(one RX and one TX DMA ring, 256 descriptors each); `drivers/eth.c` is the
+Ethernet layer above it (`include/eth.h`), and `net/` is BerryBasiC's own IPv4
+stack on top (ARP, ICMP, UDP, TCP, DHCP, DNS). The whole picture, the BASIC
+`NET…` keywords and the C `<net.h>` API are in **[Networking.md](Networking.md)**.
+
+- The MAC address comes from the firmware (mailbox tag `0x00010003`).
+- Boot only starts autonegotiation and DHCP and waits for neither. The link and
+  the address arrive a few seconds later and are picked up from the input loop
+  (like USB hot-plug), so plugging the cable in later works too. Toasts show the
+  link speed and then the address; unplugging shows *Ethernet cable unplugged*.
+- `NETSTAT` shows the state; `ping <router>` (the `/SYS/PING.POD` command) checks the path out. Every step logs a `[GENET]` / `[ETH]` / `[NET]`
+  line, written to `BOOTLOG.TXT` (also on each link or address change):
+  controller revision, PHY id (`600D84A2`), link speed, the DHCP lease, gateway
+  and DNS server.
+- A USB CDC-ECM Ethernet adapter on the USB-C (DWC2) port is used when the onboard
+  port cannot be brought up (`drivers/usb_net.c`); this is also how `make run`
+  gives QEMU a network.
+- GENET exists only on real hardware: QEMU's `raspi4b` has no model of it, so
+  there the network comes from that USB adapter (`make run` adds QEMU's
+  `usb-net`), or is loopback-only without one (`localhost` still works).
+
+**Testing it** from a Linux PC on the same LAN: `ping` the address `NETSTAT`
+shows, or run `/EXAMPLES/NETWORK/CHATSRV.BAS` and `telnet <pi> 2323`. Below IP,
+the Ethernet layer also answers raw frames of the experimental EtherType
+`0x88B5` (`BBPING…` → `BBPONG…`) and broadcasts a `BBHELLO <mac> <speed>` frame
+whenever its link comes up - useful if IP itself misbehaves:
+
+```bash
+sudo tools/ethtest.py eth0                  # broadcast pings; prints the Pi's MAC + RTT
+sudo tools/ethtest.py eth0 dc:a6:32:xx:xx:xx -n 200 -s 1400   # unicast, full-size frames
+sudo tools/ethtest.py eth0 --listen         # then replug the Pi's cable: shows BBHELLO
+```
+
+If pings time out at 1000 Mbit/s but work when the PC forces 100 Mbit/s, try
+`GENET_ID_MODE_DIS 1` in `drivers/genet.c` (RGMII TX clock delay; see the
+comment there).
+
 ## Reading the boot log without a serial cable
 
 The kernel writes the entire boot log to **`BOOTLOG.TXT`** in the root of the SD

@@ -22,6 +22,7 @@ While mainly it is still a BASIC interpreter and executor, the ***BerryBasiC*** 
 - Sprites with alpha, double buffering, render-to-sprite, tilemaps, TrueType text
 - Four-channel sound, USB keyboard and mouse, multiple keyboard layouts
 - GPIO, I²C, edge detection — `PIN 17, 1` lights an LED, no driver, no permissions
+- Gigabit Ethernet with its own TCP/IP stack (DHCP, DNS, TCP, UDP, ping) — `c = NETCONNECT("example.com", 80)`, servers with `NETLISTEN`; see [doc/Networking.md](doc/Networking.md)
 - Files and directories on the SD card, opened as channels
 - An event system: `ON TIMER`, `ON PIN`, `ON MOUSE`
 
@@ -30,6 +31,7 @@ While mainly it is still a BASIC interpreter and executor, the ***BerryBasiC*** 
 - Compile C to a position-independent AArch64 blob, load it with `SEED`, call it with `CALL`
 - A versioned service ABI: printing, keyboard, variables, arrays, files, GPIO, graphics
 - A freestanding seed libc (`malloc`, `qsort`, `string.h`, `ctype.h`) over a private heap
+- `<net.h>`: networking in a few calls — `net_open("host", 80)`, `net_read_line`, `net_http_get` — not the Berkeley socket maze
 - Seeds can register **new language keywords** and are autoloaded at boot
 
 **Native Apps**
@@ -46,25 +48,33 @@ You need a Linux (or WSL2) environment with an AArch64 cross-toolchain:
 
 ```bash
 sudo apt install build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-                 make cmake git dosfstools qemu-system-arm
+                 make cmake git dosfstools qemu-system-arm libsdl2-dev
 
 git clone https://github.com/fritzone/berrybasic
 cd berrybasic
 
 make            # build/kernel8.img  - the bare-metal image
 make seeds      # build/seeds/*.sed  - the native extension blobs
-make host       # build/basic_host   - the interpreter, running on your desktop
+make host       # build/basic_host   - the interpreter in your terminal (text only)
+make sdl        # build/basic_sdl    - the full machine in a desktop window (text + graphics)
 ```
 
 > **On Windows:** use WSL2 with the packages above, and clone into your Linux home directory (`~`), not `/mnt/c` — the Windows filesystem doesn't support the permission operations git needs, and builds there are far slower.
 
 ### Try it without hardware
 
-The fastest way in is the host build — the same interpreter, with desktop backends:
+The fastest way in is the desktop build: the same interpreter *and* the same console and graphics code as the Pi, drawing into an SDL2 window at the configured resolution, font and keyboard layout. A program that runs here looks pixel-for-pixel the same on the Pi:
 
 ```bash
-./build/basic_host
+./build/basic_sdl                                    # Alt+Enter toggles fullscreen; -s mirrors output to stdout
+./build/basic_sdl examples/graphics/imgload.bas      # LOAD and RUN a program straight away
 ```
+
+Given a program, `basic_sdl` switches to that program's directory, so the images, fonts and data files it loads are found next to it. It runs the program right after the banner and leaves you at the `>` prompt when it ends.
+
+Files are loaded from and saved to the current directory, matching names case-insensitively as FAT does. Sound is silent, and seeds and PODs (which are AArch64 machine code) only run on the Pi or under QEMU.
+
+For scripting and debugging, `./build/basic_host` runs the interpreter in your terminal instead (text only, reads stdin).
 
 Or run the real kernel under emulation:
 

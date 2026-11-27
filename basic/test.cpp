@@ -2116,3 +2116,70 @@ TEST_CASE("reserved words are rejected as names") {
     REQUIRE_THAT(run("10 BUFFER ON\n20 PRINT \"ok\"\n30 BUFFER OFF"),
                  ContainsSubstring("ok"));
 }
+
+// --- networking (NET* keywords; the host backend is the OS's sockets, so these
+// run over 127.0.0.1 with no setup) ----------------------------------------------
+TEST_CASE("net: TCP over loopback - lines, raw bytes, end of stream") {
+    std::string out = run(
+        "10 s = NETLISTEN(45201)\n"
+        "20 c = NETCONNECT(\"localhost\", 45201)\n"
+        "30 k = NETACCEPT(s, 200)\n"
+        "40 NETPRINT c, \"n=\"; 6 * 7\n"
+        "50 PRINT \"[\" + NETLINE$(k, 200) + \"]\"\n"
+        "60 NETSEND k, \"raw\"\n"
+        "70 NETCLOSE k\n"
+        "80 PRINT \"<\" + NETRECV$(c, 200) + \">\"\n"
+        "90 PRINT \"eof=\"; NETEOF(c)\n"
+        "100 NETCLOSE 0");
+    REQUIRE_THAT(out, ContainsSubstring("[n=42]"));
+    REQUIRE_THAT(out, ContainsSubstring("<raw>"));
+    REQUIRE_THAT(out, ContainsSubstring("eof=-1"));
+}
+
+TEST_CASE("net: UDP datagram and sender address") {
+    std::string out = run(
+        "10 u = NETUDP(0) : v = NETUDP(45202)\n"
+        "20 NETSENDTO u, \"127.0.0.1\", 45202, \"ping\"\n"
+        "30 PRINT NETRECV$(v, 200); \" \"; LEFT$(NETPEER$(v), 10)\n"
+        "40 NETCLOSE 0");
+    REQUIRE_THAT(out, ContainsSubstring("ping 127.0.0.1:"));
+}
+
+TEST_CASE("net: failures are catchable errors, absences are empty values") {
+    std::string out = run(
+        "10 TRY\n"
+        "20   c = NETCONNECT(\"127.0.0.1\", 1)\n"
+        "30 CATCH\n"
+        "40   PRINT \"caught \"; ERR$\n"
+        "50 ENDTRY\n"
+        "60 PRINT \"[\"; NETRESOLVE$(\"no.such.host.invalid\"); \"]\"\n"
+        "70 s = NETLISTEN(45203)\n"
+        "80 PRINT \"none=\"; NETACCEPT(s, 0)\n"
+        "90 NETCLOSE s");
+    REQUIRE_THAT(out, ContainsSubstring("caught Connection refused"));
+    REQUIRE_THAT(out, ContainsSubstring("[]"));
+    REQUIRE_THAT(out, ContainsSubstring("none=0"));
+    REQUIRE_THAT(run("10 NETSEND 99, \"x\""), ContainsSubstring("Bad connection handle"));
+}
+
+TEST_CASE("net: RUN closes the connections of the previous run") {
+    // The listener from the first RUN must be gone, or the second NETLISTEN on
+    // the same port would fail with "Port in use".
+    std::string out = run_raw(
+        "10 s = NETLISTEN(45204)\n"
+        "20 PRINT \"listening\"\n"
+        "RUN\n"
+        "RUN\n");
+    REQUIRE_THAT(out, !ContainsSubstring("Port in use"));
+}
+
+TEST_CASE("an unknown command word says so, instead of 'Expected ='") {
+    // `ping host` with no /sys/PING.POD on the card must not read as a broken
+    // assignment to a variable called PING.
+    REQUIRE_THAT(run("10 nocmd google.com"), ContainsSubstring("No such command: NOCMD (no /SYS/NOCMD.POD)"));
+    REQUIRE_THAT(run("10 nocmd"), ContainsSubstring("No such command"));
+    // Assignments - plain, array element, record field, indirection - are untouched.
+    REQUIRE_THAT(run("10 x = 5\n20 PRINT x"), ContainsSubstring("5"));
+    REQUIRE_THAT(run("10 DIM a(3)\n20 a(1) = 7\n30 PRINT a(1)"), ContainsSubstring("7"));
+    REQUIRE_THAT(run("10 DIM m 4\n20 m?1 = 66\n30 PRINT m?1"), ContainsSubstring("66"));
+}

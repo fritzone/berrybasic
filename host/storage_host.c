@@ -1,8 +1,14 @@
 // Host storage backend: BASIC LOAD/SAVE map to real files in the current
 // directory, so the feature can be tested natively. Mirrors the target FAT
 // backend's storage.h API.
+//
+// Like FAT, names are matched case-insensitively: LOAD "PIC.PNG" finds pic.png,
+// and SAVE over an existing file of another case replaces it rather than making
+// a second one. An exact match always wins, so this costs nothing in the usual
+// case. (See host_path.)
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -13,7 +19,49 @@
 
 int stg_init(void) { return 0; }
 
+// Resolve `name` the way FAT would: if it exists as written, use it; otherwise
+// walk it one component at a time, replacing each component that does not exist
+// exactly by a case-insensitive match from its directory. Components with no
+// match are kept as written (so a new file is created under the given name).
+// Returns `name` itself or `buf`.
+static const char *host_path(const char *name, char *buf, size_t bufsz) {
+    struct stat st;
+    if (!name || !name[0] || stat(name, &st) == 0) return name;
+    size_t o = 0;
+    const char *p = name;
+    if (*p == '/') { buf[o++] = '/'; while (*p == '/') p++; }
+    while (*p) {
+        const char *e = strchr(p, '/');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        char comp[256];
+        if (n >= sizeof comp || o + n + 2 >= bufsz) return name;   // too long: as is
+        memcpy(comp, p, n); comp[n] = 0;
+        buf[o] = 0;
+        char probe[4096];
+        snprintf(probe, sizeof probe, "%s%s", o ? buf : "", comp);
+        if (stat(probe, &st) != 0 && strcmp(comp, ".") && strcmp(comp, "..")) {
+            DIR *d = opendir(o ? buf : ".");
+            if (d) {
+                struct dirent *de;
+                while ((de = readdir(d)))
+                    if (!strcasecmp(de->d_name, comp) && strlen(de->d_name) == n) {
+                        memcpy(comp, de->d_name, n);
+                        break;
+                    }
+                closedir(d);
+            }
+        }
+        memcpy(buf + o, comp, n); o += n;
+        p += n;
+        if (*p == '/') { buf[o++] = '/'; while (*p == '/') p++; }
+    }
+    buf[o] = 0;
+    return buf;
+}
+#define HOST_PATH(n) char n##_buf[4096]; n = host_path(n, n##_buf, sizeof n##_buf)
+
 int stg_read(const char *name, char *buf, int maxlen) {
+    HOST_PATH(name);
     FILE *f = fopen(name, "rb");
     if (!f) return STG_ENOTFOUND;
     int n = (int)fread(buf, 1, maxlen, f);
@@ -22,6 +70,7 @@ int stg_read(const char *name, char *buf, int maxlen) {
 }
 
 int stg_write(const char *name, const char *data, int len) {
+    HOST_PATH(name);
     FILE *f = fopen(name, "wb");
     if (!f) return STG_EIO;
     int n = (int)fwrite(data, 1, len, f);
@@ -30,6 +79,7 @@ int stg_write(const char *name, const char *data, int len) {
 }
 
 int stg_delete(const char *name) {
+    HOST_PATH(name);
     return remove(name) == 0 ? 0 : STG_ENOTFOUND;
 }
 
@@ -41,6 +91,7 @@ int stg_open(const char *name, int mode) {
     int idx = -1;
     for (int i = 0; i < STG_MAX_FILES; i++) if (!chan[i]) { idx = i; break; }
     if (idx < 0) return 0;
+    HOST_PATH(name);
     const char *m = (mode == STG_M_READ)  ? "rb"
                   : (mode == STG_M_WRITE)  ? "wb+"
                                            : "r+b";   // STG_M_UPDATE
@@ -131,11 +182,13 @@ void stg_dir(void) {
 
 // --- directories (map to the real filesystem) -------------------------------
 int stg_mkdir(const char *path) {
+    HOST_PATH(path);
     if (mkdir(path, 0777) == 0) return 0;
     return (errno == EEXIST) ? STG_EEXIST : STG_EIO;
 }
 
 int stg_rmdir(const char *path) {
+    HOST_PATH(path);
     if (rmdir(path) == 0) return 0;
     if (errno == ENOTEMPTY || errno == EEXIST) return STG_ENOTEMPTY;
     if (errno == ENOENT) return STG_ENOTFOUND;
@@ -143,6 +196,7 @@ int stg_rmdir(const char *path) {
 }
 
 int stg_chdir(const char *path) {
+    HOST_PATH(path);
     return chdir(path) == 0 ? 0 : STG_ENOTFOUND;
 }
 
@@ -158,6 +212,7 @@ static char enum_dir[1024];
 int stg_diropen(const char *path) {
     if (enum_d) { closedir(enum_d); enum_d = NULL; }
     const char *p = (path && path[0]) ? path : ".";
+    char p_buf[4096]; p = host_path(p, p_buf, sizeof p_buf);
     enum_d = opendir(p);
     if (!enum_d) return STG_ENOTFOUND;
     snprintf(enum_dir, sizeof enum_dir, "%s", p);

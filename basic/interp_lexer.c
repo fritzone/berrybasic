@@ -128,6 +128,15 @@ const kwent_t kwtab[] = {
     { "EXT",   KW_EXT   }, { "PTR",  KW_PTR  }, { "CLOSE", KW_CLOSE },
     { "TAB",   KW_TAB   }, { "SPC",  KW_SPC   }, { "USING", KW_USING },
     { "HEX$",  KW_HEXS  }, { "BIN$", KW_BINS  }, { "FORMAT$", KW_FORMATS },
+    { "NETCONNECT", KW_NETCONNECT }, { "NETLISTEN", KW_NETLISTEN },
+    { "NETACCEPT", KW_NETACCEPT }, { "NETUDP", KW_NETUDP },
+    { "NETRECV$", KW_NETRECVS }, { "NETLINE$", KW_NETLINES },
+    { "NETEOF", KW_NETEOF }, { "NETAVAIL", KW_NETAVAIL },
+    { "NETPING", KW_NETPING }, { "NETRESOLVE$", KW_NETRESOLVES },
+    { "NETPEER$", KW_NETPEERS }, { "NETIP$", KW_NETIPS },
+    { "NETSEND", KW_NETSEND }, { "NETPRINT", KW_NETPRINT },
+    { "NETCLOSE", KW_NETCLOSE }, { "NETSENDTO", KW_NETSENDTO },
+    { "NETSTAT", KW_NETSTAT }, { "NETCONFIG", KW_NETCONFIG },
 };
 const int kwcount = (int)(sizeof(kwtab) / sizeof(kwtab[0]));
 

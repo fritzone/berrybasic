@@ -21,8 +21,9 @@
 // browsing set (dir_open/dir_read/getcwd/chdir); v19 appended the clipboard
 // (clip_set/clip_get/clip_len); v20 appended icache_sync; v21-23 blit/keys/audio;
 // v24 appended run_basic; v25 appended the debugger group (dbg_*, POD_CAP_DEBUG);
-// v26 appended screen_save/screen_restore (CAP_GRAPHICS).
-#define BERRY_ABI_VERSION 26u
+// v26 appended screen_save/screen_restore (CAP_GRAPHICS); v27 appended the
+// networking group (net_*, CAP_NET).
+#define BERRY_ABI_VERSION 27u
 
 // Modes for the file_open service.
 #define BERRY_FOPEN_READ   0
@@ -342,6 +343,43 @@ typedef struct BerryServices {
     // own UI over the front, and shows the output again with screen_restore.
     void (*screen_save)(void);
     void (*screen_restore)(void);
+
+    // v27: networking (CAP_NET) - TCP, UDP, DNS and ping over the machine's IP
+    // stack. Deliberately not the Berkeley socket API: an IPv4 address is one
+    // unsigned number in ordinary order (a.b.c.d = a<<24 | b<<16 | c<<8 | d), a
+    // connection is a small positive handle, and every call that can wait takes
+    // its timeout in milliseconds (0 = don't wait, <0 = no limit; Ctrl+C still
+    // interrupts). Results are >= 0 on success or a negative NET_* error code (see
+    // <net.h>, the easy C library on top of these). Handles a program POD leaves
+    // open are closed when it exits.
+    //   net_state      -> 0 no NIC, 1 no link, 2 waiting for an address, 3 up;
+    //                     fills our address / netmask / gateway / DNS (each may be 0)
+    //   net_wait_up    wait until state 3 (after boot / cable plugged): 0 or error
+    //   net_resolve    a host name or dotted quad -> *ip
+    //   net_ping       ICMP echo -> round trip in microseconds
+    //   net_connect / net_listen / net_accept / net_udp_open -> a handle
+    //   net_send       TCP: all len bytes (or as many as fit before the timeout)
+    //   net_recv       TCP: what has arrived, 0 = the peer closed; UDP: one datagram
+    //   net_recv_line  TCP: one line without CR/LF, NUL-terminated
+    //   net_udp_send / net_udp_recv   datagrams to / from any host
+    //   net_avail      bytes / datagram size / pending connections, never waits
+    //   net_peer       the remote end (last sender, for UDP)
+    int  (*net_state)(unsigned *ip, unsigned *mask, unsigned *gw, unsigned *dns);
+    int  (*net_wait_up)(int timeout_ms);
+    int  (*net_resolve)(const char *host, unsigned *ip, int timeout_ms);
+    int  (*net_ping)(unsigned ip, int timeout_ms);
+    int  (*net_connect)(unsigned ip, int port, int timeout_ms);
+    int  (*net_listen)(int port);
+    int  (*net_accept)(int listener, int timeout_ms);
+    int  (*net_udp_open)(int port);
+    int  (*net_send)(int h, const void *buf, int len, int timeout_ms);
+    int  (*net_recv)(int h, void *buf, int max, int timeout_ms);
+    int  (*net_recv_line)(int h, char *buf, int max, int timeout_ms);
+    int  (*net_udp_send)(int h, unsigned ip, int port, const void *buf, int len);
+    int  (*net_udp_recv)(int h, void *buf, int max, unsigned *ip, int *port, int timeout_ms);
+    int  (*net_avail)(int h);
+    int  (*net_peer)(int h, unsigned *ip, int *port);
+    int  (*net_close)(int h);
 } BerryServices;
 
 // The one services pointer the berry-libc reads. A POD's crt0 sets it before
