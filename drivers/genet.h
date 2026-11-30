@@ -12,6 +12,9 @@
 // The link (autonegotiation, cable plug/unplug) is watched by genet_link_poll(),
 // so bring-up never blocks waiting for a cable.
 //
+// genet_init() runs a loopback self-test (MAC, then PHY at 1000 Mbit/s) that
+// picks working RGMII clock delays; everything is logged with a [GENET] tag.
+//
 // Real hardware only: QEMU's raspi4b does not model GENET (it faults).
 // ---------------------------------------------------------------------------
 
@@ -55,6 +58,12 @@ void genet_recv_done(void);
 
 // Accept every frame on the wire (1), or only broadcast + our own address (0).
 void genet_set_promisc(int on);
+
+// Diagnostics: genet_watch() runs a one-shot health check some seconds after
+// link up (call it regularly, e.g. with the link poll); genet_diag_dump()
+// logs the controller's registers, ring indices, MIB counters and PHY state.
+void genet_watch(void);
+void genet_diag_dump(const char *why);
 
 uint32_t           genet_phy_id(void);   // PHY ID (regs 2:3), 0 before init
 const genet_stats *genet_get_stats(void);

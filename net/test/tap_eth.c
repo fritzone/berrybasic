@@ -48,6 +48,7 @@ int eth_link_speed(void)       { return g_fd >= 0 ? 1000 : 0; }
 int eth_link_full_duplex(void) { return 1; }
 const uint8_t *eth_mac(void)   { return g_mac; }
 void eth_set_promisc(int on)   { (void)on; }
+void eth_diag(const char *why) { (void)why; }
 const eth_stats *eth_get_stats(void) { return &g_stats; }
 
 void eth_format_mac(const uint8_t *m, char *out) {

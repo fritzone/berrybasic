@@ -166,3 +166,14 @@ the TCP stack.
 `[ETH]` and `[NET]` lines (DHCP lease, gateway, DNS). From a PC: `ping` the Pi,
 `telnet <pi> 2323` to `/EXAMPLES/NETWORK/CHATSRV.BAS`, or check the raw Ethernet
 path below IP with `sudo tools/ethtest.py eth0` (see `doc/README-realhw.md`).
+
+**Bring-up diagnostics (GENET).** At boot the driver runs a self-test: frames
+looped inside the MAC (DMA rings, cache maintenance, receive filter), then
+through the PHY at 1000 Mbit/s, which only passes with correct RGMII clock
+delays. It tries the delay combinations in turn (MAC TX delay on/off, PHY RX
+skew on/off), keeps the first that works, and falls back to advertising
+10/100 only if none does. The log also shows the first frames sent and received
+(`[ETH] tx/rx #n`), every DHCP message, and - while the link is up but no
+address has come - the controller's registers, ring indices, MIB counters and
+PHY state every 3 s (then every 30 s). `NETCONFIG DIAG` prints the same dump on
+demand. Each dump is saved to `BOOTLOG.TXT` right away.

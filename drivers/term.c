@@ -19,6 +19,7 @@
 #include "gfx.h"
 #include "basic.h"
 #include "buildconfig.h"
+#include "inet.h"
 #ifndef FB_WIDTH
 #define FB_WIDTH  CFG_FB_WIDTH
 #endif
@@ -682,7 +683,7 @@ static void pointer_tick(void) {
 // System-monitor overlay (toggled by F12)
 // ---------------------------------------------------------------------------
 // A small always-on-top panel in the top-right corner showing CPU load, heap
-// used/free and uptime. It draws straight onto the VISIBLE front buffer
+// used/free, uptime and the network state (link, address, gateway). It draws straight onto the VISIBLE front buffer
 // (gfx_front_*), so it shows through BUFFER ON / SPRITETARGET and survives a
 // program's own drawing; the pixels it covers are saved so it lifts cleanly when
 // toggled off. Painting is fully opaque (no read-back of its own pixels), so
@@ -692,12 +693,13 @@ static void pointer_tick(void) {
 // stays visible while a program runs (the interpreter polls keys between lines).
 
 #define OV_TXTPAD 5                         // left/right inset for the body
-#define OV_COLS   13                        // body width, in characters
-#define OV_ROWSB  6                         // body rows (CPU, MEM, VARS, USE, FRE, UP)
+#define OV_COLS   16                        // body width, in characters (fits "255.255.255.255")
+#define OV_ROWSB  10                        // body rows: CPU, MEM, VARS, USE, FRE, UP,
+                                            //   NETWORK heading, state, address, gateway
 #define OV_W      (OV_COLS * CHAR_W + 2 * OV_TXTPAD)
-#define OV_H      (CHAR_H + OV_ROWSB * CHAR_H + 8)   // title row + body + bottom pad
+#define OV_H      (CHAR_H + OV_ROWSB * CHAR_H + 8 + 3)   // title row + body + pads
 #define OV_MARGIN 8                         // gap from the screen edges
-#define OV_CAP    (128 * 128)               // save-under capacity (>= OV_W*OV_H)
+#define OV_CAP    (OV_W * OV_H)             // save-under capacity
 
 static int      g_sysmon_drawn = 0;         // panel currently painted on-screen
 static int      g_ov_x = 0, g_ov_y = 0;     // panel top-left (front-buffer pixels)
@@ -711,6 +713,8 @@ static uint64_t g_cpu_last_t = 0, g_cpu_last_idle = 0;
 static int      g_ov_cpu = 0;               // 0..100
 static int      g_ov_mem_pm = 0, g_ov_var_pm = 0;   // per-mille (0..1000)
 static char     g_ov_use[16], g_ov_fre[16], g_ov_up[16];
+static char     g_ov_net[24], g_ov_ip[24], g_ov_gw[24];   // network rows
+static int      g_ov_net_st;                // INET_ST_* (picks the state colour)
 static uint64_t g_ov_stat_t = 0;
 
 // --- little front-buffer draw helpers (opaque; ignore clip/target/buffering) --
@@ -855,6 +859,43 @@ static void toast_tick(void) {
     if (g_toast_on && con_micros() >= g_toast_until) toast_erase();
 }
 
+// "a.b.c.d" appended to d.
+static void ov_cat_ip(char *d, inet_ip a) {
+    char t[16]; inet_format(a, t); ov_cat(d, t);
+}
+
+// The network rows: state ("1000 Mbit DHCP", "DHCP...", "no cable"), the
+// address with its prefix length, and the gateway.
+static void sysmon_net(void) {
+    inet_ip ip = 0, mask = 0, gw = 0;
+    int st = inet_config(&ip, &mask, &gw, 0);
+    int speed = inet_link_speed();
+    g_ov_net_st = st;
+    g_ov_net[0] = g_ov_ip[0] = g_ov_gw[0] = 0;
+    if (st == INET_ST_NONIC)       ov_cat(g_ov_net, "no interface");
+    else if (st == INET_ST_NOLINK) ov_cat(g_ov_net, "no cable");
+    else {
+        if (speed) { ov_cat_u(g_ov_net, (unsigned long)speed); ov_cat(g_ov_net, " Mbit "); }
+        ov_cat(g_ov_net, st == INET_ST_UP ? (inet_dhcp_active() ? "DHCP" : "static")
+                                          : "DHCP...");
+    }
+    if (ip) {
+        int prefix = 0;
+        for (inet_ip m = mask; m & 0x80000000u; m <<= 1) prefix++;
+        ov_cat_ip(g_ov_ip, ip);
+        if (mask && ov_slen(g_ov_ip) + 3 <= OV_COLS) { ov_cat(g_ov_ip, "/"); ov_cat_u(g_ov_ip, (unsigned long)prefix); }
+    } else {
+        ov_cat(g_ov_ip, st >= INET_ST_NOADDR ? "no address" : "-");
+    }
+    if (gw) {
+        char t[16]; inet_format(gw, t);
+        if (ov_slen(t) + 3 <= OV_COLS) ov_cat(g_ov_gw, "GW ");
+        ov_cat(g_ov_gw, t);
+    } else if (ip) {
+        ov_cat(g_ov_gw, "GW -");
+    }
+}
+
 static void sysmon_recompute(uint64_t now) {
     if (g_cpu_last_t == 0) { g_cpu_last_t = now; g_cpu_last_idle = g_idle_us; }
     uint64_t win = now - g_cpu_last_t;
@@ -882,6 +923,7 @@ static void sysmon_recompute(uint64_t now) {
     unsigned long mm = sec / 60, ss = sec % 60;
     g_ov_up[0] = 0; ov_cat(g_ov_up, "UP "); ov_cat_u(g_ov_up, mm);
     ov_cat(g_ov_up, ss < 10 ? ":0" : ":"); ov_cat_u(g_ov_up, ss);
+    sysmon_net();
     g_ov_stat_t = now;
 }
 
@@ -941,6 +983,19 @@ static void sysmon_render(uint64_t now) {
     ov_text(g_ov_use, bx, by + 3 * CHAR_H, dim);
     ov_text(g_ov_fre, bx, by + 4 * CHAR_H, dim);
     ov_text(g_ov_up,  bx, by + 5 * CHAR_H, dim);
+
+    // Network section, under its own heading bar.
+    int ny = by + 6 * CHAR_H + 3;
+    ov_fill(g_ov_x + 1, ny, OV_W - 2, CHAR_H, title);
+    { const char *t = "NETWORK";
+      ov_text(t, g_ov_x + (OV_W - ov_slen(t) * CHAR_W) / 2, ny, rgb_pixel(255,255,255)); }
+    uint32_t stc = g_ov_net_st == INET_ST_UP     ? rgb_pixel( 70, 200, 110)    // green
+                 : g_ov_net_st == INET_ST_NOADDR ? rgb_pixel(220, 185,  60)    // amber
+                 : g_ov_net_st == INET_ST_NOLINK ? rgb_pixel(220,  80,  70)    // red
+                 :                                 dim;
+    ov_text(g_ov_net, bx, ny + 1 * CHAR_H, stc);
+    ov_text(g_ov_ip,  bx, ny + 2 * CHAR_H, dim);
+    ov_text(g_ov_gw,  bx, ny + 3 * CHAR_H, dim);
 }
 
 static void sysmon_paint(uint64_t now) {

@@ -74,6 +74,9 @@ int  eth_send_raw(const void *frame, int len);
 int  eth_register(uint16_t ethertype, eth_handler fn);
 
 void eth_set_promisc(int on);
+
+// Log the NIC's registers/counters and the layer's statistics (why = a tag).
+void eth_diag(const char *why);
 const eth_stats *eth_get_stats(void);
 
 // "aa:bb:cc:dd:ee:ff" into out (>= 18 bytes).

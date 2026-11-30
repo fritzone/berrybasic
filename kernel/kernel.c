@@ -253,6 +253,10 @@ static void net_tick(void) {
     inet_poll();
     int ev = inet_events();
     if (!ev) return;
+    // Only diagnostics were logged (no toast): persist them. Never flush on
+    // mere log growth - every keystroke echo goes to the log, and rewriting
+    // BOOTLOG.TXT blocks the input loop for a long time.
+    if (ev == INET_EV_DIAG) { flush_boot_log(); return; }
     char t[40]; t[0] = 0;
     inet_ip ip;
     int st = inet_config(&ip, 0, 0, 0);

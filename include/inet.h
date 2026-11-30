@@ -44,6 +44,7 @@ typedef unsigned int inet_ip;     // a.b.c.d == (a<<24)|(b<<16)|(c<<8)|d
 // inet_events() bits, for the console to show notifications.
 #define INET_EV_LINK      0x1       // link went up or down
 #define INET_EV_ADDR      0x2       // an address was acquired (or lost)
+#define INET_EV_DIAG      0x4       // diagnostics were logged (worth persisting)
 
 // --- lifecycle / configuration ----------------------------------------------
 int  inet_init(const unsigned char mac[6]);   // Pi: bring the stack up; 1 = NIC present
@@ -58,6 +59,7 @@ void inet_use_dhcp(void);            // (re)start DHCP
 int  inet_wait_up(int timeout_ms);   // wait for INET_ST_UP; 0 ok or an error
 const unsigned char *inet_mac(void); // the interface MAC (6 bytes), or 0
 int  inet_link_speed(void);          // Mbit/s, 0 while down
+void inet_diag(void);                // log NIC registers/counters + stack state
 
 // A predicate polled during every wait; nonzero aborts it with INET_ERR_ABORTED.
 // The interpreter installs one that watches for Ctrl+C.

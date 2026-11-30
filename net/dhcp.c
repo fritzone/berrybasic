@@ -89,7 +89,23 @@ static void drop_lease(void) {
     g_lease_ip = 0;
 }
 
+static const char *msg_name(int t) {
+    static const char *n[] = { "?", "DISCOVER", "OFFER", "REQUEST", "DECLINE", "ACK", "NAK", "RELEASE", "INFORM" };
+    return t >= 1 && t <= 8 ? n[t] : n[0];
+}
+
 static void transmit(void) {
+    static const char *st_name[] = { "off", "init", "selecting", "requesting", "bound",
+                                     "renewing", "rebinding", "rebooting" };
+    {
+        char b[64]; int n = 0;
+        const char *p = "DHCP: transmit, state ";
+        while (*p) b[n++] = *p++;
+        for (p = st_name[g_st]; *p; ) b[n++] = *p++;
+        for (p = ", try "; *p; ) b[n++] = *p++;
+        b[n] = 0;
+        net_log_num(b, (long)g_tries + 1);
+    }
     switch (g_st) {
         case D_SELECTING:
             send_msg(DISCOVER, 0, g_lease_ip, 0, 0xFFFFFFFFu);
@@ -113,9 +129,16 @@ static void transmit(void) {
 }
 
 static void on_reply(inet_ip src, int sport, const uint8_t *m, int len) {
-    (void)src; (void)sport;
-    if (len < 240 || m[0] != 2 || rd32(m + 4) != g_xid || rd32(m + 236) != MAGIC) return;
-    for (int k = 0; k < 6; k++) if (m[28 + k] != eth_mac()[k]) return;
+    (void)sport;
+    static int ignored;
+    if (len < 240 || m[0] != 2 || rd32(m + 4) != g_xid || rd32(m + 236) != MAGIC) {
+        if (ignored < 8) { ignored++; net_log_ip("DHCP: ignored a reply (not for our xid) from ", src); }
+        return;
+    }
+    for (int k = 0; k < 6; k++) if (m[28 + k] != eth_mac()[k]) {
+        if (ignored < 8) { ignored++; net_log_ip("DHCP: ignored a reply (other chaddr) from ", src); }
+        return;
+    }
     int type = 0;
     inet_ip mask = 0, router = 0, dns0 = 0, dns1 = 0, server = 0;
     uint32_t lease = 0, t1 = 0, t2 = 0;
@@ -140,6 +163,16 @@ static void on_reply(inet_ip src, int sport, const uint8_t *m, int len) {
         i += 2 + n;
     }
     inet_ip yi = rd32(m + 16);
+    {
+        char b[48]; int n = 0;
+        const char *p = "DHCP: got ";
+        while (*p) b[n++] = *p++;
+        for (p = msg_name(type); *p; ) b[n++] = *p++;
+        for (p = " from "; *p; ) b[n++] = *p++;
+        b[n] = 0;
+        net_log_ip(b, server ? server : src);
+        if (yi) net_log_ip("DHCP:   offered/assigned address ", yi);
+    }
 
     if (type == OFFER && g_st == D_SELECTING && yi) {
         g_offer = yi;
@@ -196,6 +229,7 @@ void dhcp_stop(void) {
 }
 
 int dhcp_running(void) { return g_st != D_OFF; }
+int dhcp_state(void)   { return g_st; }
 
 void dhcp_link(int up) {
     if (g_st == D_OFF) return;

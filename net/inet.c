@@ -19,6 +19,8 @@ static int      g_events;
 static int      g_link_was;
 static int      g_in_poll;
 static uint64_t g_last_tick;
+static uint64_t g_diag_next;        // next periodic diagnostics dump (no address yet)
+static int      g_diag_count;
 static uint32_t g_rand;
 static int    (*g_abort)(void);
 
@@ -113,7 +115,10 @@ void inet_set_addr(inet_ip ip, inet_ip mask, inet_ip gw, inet_ip dns0, inet_ip d
     int had = g_ip != 0;
     g_ip = ip; g_mask = ip ? mask : 0; g_gw = ip ? gw : 0;
     g_dns[0] = ip ? dns0 : 0; g_dns[1] = ip ? dns1 : 0;
-    if (had != (ip != 0)) g_events |= INET_EV_ADDR;
+    if (had != (ip != 0)) {
+        g_events |= INET_EV_ADDR;
+        if (ip) eth_diag("address acquired");
+    }
     dns_flush();
 }
 
@@ -200,7 +205,26 @@ void inet_poll(void) {
         tcp_tick();
     }
     tcp_flush();
+    // While the link is up but no address has come, log the NIC's counters
+    // every 3 s (10 times), then every 30 s: shows where frames get lost.
+    if (g_present && eth_link_up() && !g_ip && g_now >= g_diag_next) {
+        if (g_diag_next) {
+            g_diag_count++;
+            net_log_num("no address yet - diagnostics #", (long)g_diag_count);
+            eth_diag("waiting for DHCP");
+            g_events |= INET_EV_DIAG;
+        }
+        g_diag_next = g_now + (g_diag_count < 10 ? 3000000ull : 30000000ull);
+    }
     g_in_poll = 0;
+}
+
+void inet_diag(void) {
+    if (!g_present) { net_log("diag: no network interface"); return; }
+    net_log_ip("diag: address ", g_ip);
+    net_log_num("diag: DHCP state (0 off,1 init,2 selecting,3 requesting,4 bound) ", (long)dhcp_state());
+    eth_diag("on request");
+    g_events |= INET_EV_DIAG;
 }
 
 int inet_wait(int (*cond)(void *), void *arg, int timeout_ms) {

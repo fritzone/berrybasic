@@ -24,6 +24,8 @@ const uint8_t ETH_BROADCAST[ETH_ALEN] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 #define MAX_HANDLERS   8
 #define RX_BUDGET      32          // frames dispatched per eth_poll (keeps it short)
 #define LINK_POLL_US   250000      // MDIO link check interval
+#define TRACE_TX       16          // log the first N frames sent ...
+#define TRACE_RX       32          // ... and received (bring-up diagnostics)
 
 static struct { uint16_t type; eth_handler fn; } g_handlers[MAX_HANDLERS];
 
@@ -70,6 +72,8 @@ static uint32_t nic_rx_errors(void) {
 }
 static eth_stats  g_stats;
 static uint8_t    g_txbuf[ETH_FRAME_MAX] __attribute__((aligned(8)));
+static uint32_t   g_rx_foreign;    // unicast frames for another station (promiscuous)
+static int        g_trace_tx = TRACE_TX, g_trace_rx = TRACE_RX;
 
 static inline uint32_t clo(void) { return *(volatile uint32_t *)0xFE003004UL; }
 
@@ -82,6 +86,42 @@ void eth_format_mac(const uint8_t *m, char *out) {
         out[i * 3 + 1] = hx[m[i] & 15];
         out[i * 3 + 2] = (i < 5) ? ':' : 0;
     }
+}
+
+// "[ETH] tx #3 len 342 ff:ff:ff:ff:ff:ff <- e4:5f:01:ac:38:26 IPv4 udp 68>67 (ok)"
+static void trace_frame(const char *dir, int no, const uint8_t *f, int len, const char *res) {
+    static const char hx[] = "0123456789abcdef";
+    char b[160]; int n = 0;
+#define PS(str) do { const char *q_ = (str); while (*q_ && n < 150) b[n++] = *q_++; } while (0)
+#define PD(v)   do { char d_[12]; int k_ = 0; uint32_t u_ = (uint32_t)(v); \
+                     do { d_[k_++] = (char)('0' + u_ % 10); u_ /= 10; } while (u_); \
+                     while (k_ && n < 150) b[n++] = d_[--k_]; } while (0)
+    char m[18];
+    PS("[ETH] "); PS(dir); PS(" #"); PD(no); PS(" len "); PD(len); PS(" ");
+    eth_format_mac(f, m); PS(m); PS(" <- "); eth_format_mac(f + 6, m); PS(m);
+    uint16_t type = (uint16_t)((f[12] << 8) | f[13]);
+    const uint8_t *p = f + ETH_HLEN;
+    int pl = len - ETH_HLEN;
+    if (type == ETHERTYPE_ARP && pl >= 28) {
+        PS(p[7] == 1 ? " ARP who-has " : " ARP reply ");
+        PD(p[24]); PS("."); PD(p[25]); PS("."); PD(p[26]); PS("."); PD(p[27]);
+    } else if (type == ETHERTYPE_IPV4 && pl >= 20) {
+        int hl = (p[0] & 15) * 4;
+        PS(" IPv4 "); PD(p[12]); PS("."); PD(p[13]); PS("."); PD(p[14]); PS("."); PD(p[15]);
+        PS(">"); PD(p[16]); PS("."); PD(p[17]); PS("."); PD(p[18]); PS("."); PD(p[19]);
+        if (p[9] == 17 && pl >= hl + 8) {
+            PS(" udp "); PD((p[hl] << 8) | p[hl + 1]); PS(">"); PD((p[hl + 2] << 8) | p[hl + 3]);
+        } else if (p[9] == 6) PS(" tcp");
+        else if (p[9] == 1) PS(" icmp");
+    } else {
+        PS(" type ");
+        for (int i = 12; i < 14; i++) { b[n++] = hx[f[i] >> 4]; b[n++] = hx[f[i] & 15]; }
+    }
+    if (res) { PS(" ("); PS(res); PS(")"); }
+    b[n++] = '\n'; b[n] = 0;
+#undef PS
+#undef PD
+    uart_puts(b);
 }
 
 int eth_register(uint16_t type, eth_handler fn) {
@@ -101,7 +141,14 @@ int eth_register(uint16_t type, eth_handler fn) {
 }
 
 int eth_send_raw(const void *frame, int len) {
-    if (!g_present || !g_link.up || nic_send(frame, len) < 0) { g_stats.tx_errors++; return -1; }
+    int r = !g_present ? -10 : !g_link.up ? -11 : nic_send(frame, len);
+    if (g_trace_tx > 0 && len >= ETH_HLEN) {
+        g_trace_tx--;
+        trace_frame("tx", (int)(g_stats.tx_frames + g_stats.tx_errors + 1), (const uint8_t *)frame, len,
+                    r == 0 ? "queued" : r == -11 ? "DROPPED: link down" : r == -3 ? "DROPPED: TX ring full"
+                                                                       : "DROPPED: NIC error");
+    }
+    if (r < 0) { g_stats.tx_errors++; return -1; }
     g_stats.tx_frames++;
     g_stats.tx_bytes += (uint32_t)len;
     return 0;
@@ -161,6 +208,12 @@ int eth_init(const uint8_t mac[ETH_ALEN]) {
 }
 
 static void dispatch(const uint8_t *f, int len) {
+    if (!(f[0] & 1)) {                              // unicast: must be ours (promiscuous mode)
+        int mine = 1;
+        for (int i = 0; i < ETH_ALEN; i++) if (f[i] != g_mac[i]) mine = 0;
+        if (!mine) { g_rx_foreign++; return; }
+    }
+    if (g_trace_rx > 0) { g_trace_rx--; trace_frame("rx", (int)g_stats.rx_frames + 1, f, len, 0); }
     g_stats.rx_frames++;
     g_stats.rx_bytes += (uint32_t)len;
     uint16_t type = (uint16_t)((f[12] << 8) | f[13]);
@@ -187,6 +240,7 @@ int eth_poll(void) {
     if (first || now - last >= LINK_POLL_US) {
         first = 0;
         last = now;
+        if (g_nic == ETH_NIC_GENET) genet_watch();
         if (nic_link_poll(&g_link)) {
             ev |= ETH_EV_LINK;
 #if ETH_DIAG
@@ -205,6 +259,24 @@ int eth_poll(void) {
 
     g_stats.rx_errors = nic_rx_errors();
     return ev;
+}
+
+void eth_diag(const char *why) {
+    if (!g_present) return;
+    if (g_nic == ETH_NIC_GENET) genet_diag_dump(why);
+    char b[160]; int n = 0;
+#define PS(str) do { const char *q_ = (str); while (*q_ && n < 150) b[n++] = *q_++; } while (0)
+#define PD(v)   do { char d_[12]; int k_ = 0; uint32_t u_ = (uint32_t)(v); \
+                     do { d_[k_++] = (char)('0' + u_ % 10); u_ /= 10; } while (u_); \
+                     while (k_ && n < 150) b[n++] = d_[--k_]; } while (0)
+    PS("[ETH] stats: link "); PS(g_link.up ? "up " : "down "); PD(g_link.speed);
+    PS(" | rx "); PD(g_stats.rx_frames); PS(" unhandled "); PD(g_stats.rx_unhandled);
+    PS(" foreign "); PD(g_rx_foreign); PS(" nic-err "); PD(g_stats.rx_errors);
+    PS(" | tx "); PD(g_stats.tx_frames); PS(" failed "); PD(g_stats.tx_errors);
+    b[n++] = '\n'; b[n] = 0;
+#undef PS
+#undef PD
+    uart_puts(b);
 }
 
 int  eth_present(void)          { return g_present; }

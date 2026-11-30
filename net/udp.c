@@ -93,7 +93,11 @@ void udp_input(inet_ip src, inet_ip dst, const uint8_t *p, int len) {
     int ulen = rd16(p + 4);
     if (ulen < 8 || ulen > len) return;
     if (rd16(p + 6) != 0 &&
-        csum_fold(csum_add(csum_pseudo(src, dst, IP_PROTO_UDP, ulen), p, ulen)) != 0) return;
+        csum_fold(csum_add(csum_pseudo(src, dst, IP_PROTO_UDP, ulen), p, ulen)) != 0) {
+        static int logged;
+        if (logged < 8) { logged++; net_log_num("UDP: bad checksum, dropped; port ", (long)rd16(p + 2)); }
+        return;
+    }
     int sport = rd16(p), dport = rd16(p + 2);
     const uint8_t *d = p + 8;
     int dn = ulen - 8;

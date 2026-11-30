@@ -15,7 +15,7 @@ NETCLOSE c                               close (0 = all)
 s = NETLISTEN(port) : c = NETACCEPT(s [, timeout])
 u = NETUDP(port) : NETSENDTO u, host$, port, a$
 NETIP$  NETRESOLVE$(host$)  NETPING(host$)
-NETSTAT  NETCONFIG DHCP  NETCONFIG "ip/prefix", "gw", "dns"</pre>
+NETSTAT  NETCONFIG DHCP  NETCONFIG DIAG  NETCONFIG "ip/prefix", "gw", "dns"</pre>
 <h2>Examples</h2>
 <code>
 10 c = NETCONNECT("example.com", 80)

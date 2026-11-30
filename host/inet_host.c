@@ -106,6 +106,7 @@ void inet_set_static(inet_ip ip, inet_ip mask, inet_ip gw, inet_ip dns) { (void)
 void inet_use_dhcp(void) { }
 const unsigned char *inet_mac(void) { return 0; }
 int  inet_link_speed(void) { return 0; }
+void inet_diag(void) { }
 
 static inet_ip read_gw(void) {
     FILE *f = fopen("/proc/net/route", "r");

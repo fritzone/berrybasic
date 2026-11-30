@@ -380,12 +380,17 @@ static int parse_ip_arg(value_t v, inet_ip *ip, int *prefix) {
     return inet_parse(b, ip);
 }
 
-// NETCONFIG DHCP  |  NETCONFIG "ip[/prefix]" [, "gateway" [, "dns"]]
+// NETCONFIG DHCP  |  NETCONFIG DIAG  |  NETCONFIG "ip[/prefix]" [, "gateway" [, "dns"]]
 void stmt_netconfig(void) {
     lex_next();
     if (tok == T_VAR && s_eq(tok_var, "DHCP")) {
         lex_next();
         inet_use_dhcp();
+        return;
+    }
+    if (tok == T_VAR && s_eq(tok_var, "DIAG")) {    // dump NIC/stack state to the boot log
+        lex_next();
+        inet_diag();
         return;
     }
     value_t a = need_str(); if (g_err) return;

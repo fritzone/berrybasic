@@ -140,6 +140,7 @@ void dhcp_stop(void);
 void dhcp_link(int up);
 void dhcp_tick(void);
 int  dhcp_running(void);
+int  dhcp_state(void);              // internal state number (diagnostics)
 
 // --- DNS (dns.c) -------------------------------------------------------------------------------
 int  dns_resolve(const char *name, inet_ip *out, int timeout_ms);

@@ -1328,6 +1328,7 @@ Press **F12** at any time - at the prompt or while a program runs - to toggle a 
 - **VARS** - how much of BASIC's own working memory is in use (to one decimal): the string heap that holds your string variables plus the arena that `DIM name size` hands out. This is what an ordinary program consumes, so this is the gauge to watch when you `DIM` big buffers or juggle a lot of text.
 - **USE / FRE** - the seed/POD heap (the `MEM` one) as used and free kilobytes.
 - **UP** - how long the machine has been running, as minutes:seconds.
+- **NETWORK** - the wired connection: the link speed and how the address was obtained (`1000 Mbit DHCP`, `100 Mbit static`) in green once it is ready, `DHCP...` in amber while it waits for an address, `no cable` in red; below it the address with its prefix length (`10.30.1.41/24`) and the gateway (`GW 10.30.1.1`).
 
 F12 is handled by the system, not your program, so it is swallowed and never reaches `GET`, `INKEY` or an `ON KEY` handler - a program can never see or block it. The overlay draws on top of whatever is on screen (text, graphics, even a double-buffered animation) and lifts cleanly when you switch it off.
 
@@ -3753,6 +3754,8 @@ The address normally comes from DHCP. `NETCONFIG "address/prefix" [, "gateway" [
 NETCONFIG "192.168.1.50/24", "192.168.1.1", "1.1.1.1"
 NETCONFIG DHCP
 ```
+
+`NETCONFIG DIAG` writes the network interface's registers and counters and the stack's state to the boot log (`BOOTLOG.TXT`), for troubleshooting.
 
 ## From C
 
