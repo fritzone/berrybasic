@@ -220,9 +220,14 @@ static int special_key(uint8_t kc) {
 
 // --- modifier / lock state --------------------------------------------------
 static uint8_t g_mod;                       // raw HID modifier byte, last report
-static int     g_caps, g_num = 1, g_scroll; // NumLock starts on: the keypad
-                                            // types digits, which is what the
-                                            // layout tables give it.
+static int     g_caps, g_num, g_scroll;     // NumLock starts off, as on Linux and
+                                            // Windows. The keypad types digits
+                                            // either way (the layout tables give
+                                            // it digits), but a laptop keyboard
+                                            // with a keypad laid over its letter
+                                            // keys (the CrowView Note's: J = 1,
+                                            // K = 2, ...) switches that on when
+                                            // told NumLock is on.
 static int     g_leds_dirty = 1;            // tell the device at the first poll
 
 int hid_modifiers(void) {
@@ -299,21 +304,27 @@ static int g_keys_n;
 static int      g_rep_key  = 0;                  // key to auto-repeat (0 = none)
 static uint32_t g_rep_next = 0;                  // timestamp (us) of the next repeat
 
+static int in_report(const uint8_t r[8], uint8_t kc) {
+    for (int j = 2; j < 8; j++) if (r[j] == kc) return 1;
+    return 0;
+}
+
 int hid_report_key(const uint8_t report[8], uint8_t prev[8], uint32_t now_us) {
     int out = 0;
     g_mod = report[0];                           // refresh the modifier snapshot
     g_keys_n = 0;
+    // A laptop keyboard may send NumLock together with the F-key its Fn
+    // combination sits on (Fn+F12): then that is NumLock only, not F12 too.
+    int fn_numlock = in_report(report, 0x53) && !in_report(prev, 0x53);
     for (int i = 2; i < 8; i++) {
         uint8_t kc = report[i];
         if (kc == 0) continue;
         int k = hid_to_key(kc, g_mod);           // full current key set (held state)
         if (k && g_keys_n < HID_KEYS_MAX) g_keys_down[g_keys_n++] = k;
-        int held = 0;
-        for (int j = 2; j < 8; j++)
-            if (prev[j] == kc) { held = 1; break; }
-        if (held) continue;
+        if (in_report(prev, kc)) continue;       // held, not newly pressed
         if (lock_key(kc)) continue;              // toggles a lock, types nothing
-        if (!out) out = hid_to_key(kc, g_mod);   // first newly-pressed key wins
+        if (fn_numlock && k >= KEY_F1 && k <= KEY_F12) continue;
+        if (!out) out = k;                       // first newly-pressed key wins
     }
     for (int k = 0; k < 8; k++) prev[k] = report[k];
 
@@ -336,6 +347,12 @@ int hid_repeat(uint32_t now_us) {
     if ((int32_t)(now_us - g_rep_next) < 0) return 0;   // not time yet (wrap-safe)
     g_rep_next = now_us + HID_REPEAT_RATE;
     return g_rep_key;
+}
+
+void hid_release_all(void) {
+    g_rep_key = 0;
+    g_keys_n = 0;
+    g_mod = 0;
 }
 
 // Copy the currently-held keys (BerryBasiC key codes) into out; returns count.

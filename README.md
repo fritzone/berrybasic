@@ -97,6 +97,10 @@ Then put the card in a Pi 4, connect HDMI and a USB keyboard, and power on.
 make config     # pick screen resolution, font and keyboard layout
 make newseed NAME=blur   # scaffold a new native seed
 make test       # Catch2 unit tests for the interpreter
+net/test/run.sh           # IP stack against Linux over a TAP device
+drivers/test/xhci/run.sh  # USB-A driver (hubs, HID, hot-plug) on QEMU's xHCI
+drivers/test/hid/run.sh   # HID report descriptor parser
+drivers/test/hub/run.sh   # hub port bring-up against simulated hubs
 ```
 
 ## A taste of the language

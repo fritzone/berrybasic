@@ -14,5 +14,7 @@ void uart_dec(const char *label, uint32_t v);
 // Return the in-RAM copy of everything written to the UART so far (for dumping
 // the boot log to a file on the SD card).
 void uart_log_get(const char **buf, int *len);
+// Bytes logged since boot (keeps counting when the rolling log drops old text).
+unsigned uart_log_total(void);
 
 #endif

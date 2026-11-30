@@ -1,16 +1,30 @@
 #include "xhci.h"
 #include "usb_hid.h"
+#include "hid_parse.h"
+#include "hub_port.h"
 #include "uart.h"
 #include "mmu.h"
 
 // ---------------------------------------------------------------------------
-// Minimal xHCI driver: enough to enumerate and poll a single USB boot keyboard
-// on the VL805 (Pi 4 USB-A ports). Only the happy path is implemented; every
-// step is UART-logged because this runs only on real hardware.
+// xHCI host driver for the VL805 behind the Pi 4's USB-A ports.
+//
+// Brings the controller up and enumerates every device into a device table -
+// through hubs at any depth: the USB-A ports themselves sit behind an onboard
+// hub, and a laptop shell like the CrowView adds its own hub (or two) with the
+// keyboard and touchpad behind it. On top of the table it drives:
+//   - HID keyboards and pointers: boot protocol where the device offers it,
+//     otherwise the report protocol, decoded through the device's report
+//     descriptor (hid_parse.c) - touchpads, tablets, N-key-rollover keyboards;
+//   - a generic control + bulk transport for the mass-storage layer (msc.c).
+// xhci_rescan() polls the ports of every hub, so devices can come and go at
+// any depth (hot-plug). Bringing up a hub port (debounce, reset, retries) is
+// hub_port.c's job.
 //
 // All controller-visible structures (rings, contexts, buffers) live in a
-// dedicated arena that is marked non-cacheable so the device sees CPU writes
-// without explicit cache maintenance.
+// dedicated arena that is marked non-cacheable, so the device sees CPU writes
+// without cache maintenance. Everything is UART-logged: this only runs on real
+// hardware - and in the QEMU harness (drivers/test/xhci), which runs it on
+// QEMU's generic xHCI controller.
 // ---------------------------------------------------------------------------
 
 // --- register access --------------------------------------------------------
@@ -59,18 +73,22 @@ static uintptr_t db_base;        // doorbell array
 #define IR0_ERDP        0x38
 
 // TRB types
-#define TRB_NORMAL          1
-#define TRB_SETUP           2
-#define TRB_DATA            3
-#define TRB_STATUS          4
-#define TRB_LINK            6
-#define TRB_ENABLE_SLOT     9
-#define TRB_ADDRESS_DEVICE  11
-#define TRB_CONFIGURE_EP    12
+#define TRB_NORMAL           1
+#define TRB_SETUP            2
+#define TRB_DATA             3
+#define TRB_STATUS           4
+#define TRB_LINK             6
+#define TRB_ENABLE_SLOT      9
+#define TRB_DISABLE_SLOT     10
+#define TRB_ADDRESS_DEVICE   11
+#define TRB_CONFIGURE_EP     12
 #define TRB_EVALUATE_CONTEXT 13
-#define TRB_TRANSFER_EVENT  32
-#define TRB_CMD_COMPLETION  33
-#define TRB_PORT_STATUS     34
+#define TRB_RESET_ENDPOINT   14
+#define TRB_STOP_ENDPOINT    15
+#define TRB_SET_TR_DEQUEUE   16
+#define TRB_TRANSFER_EVENT   32
+#define TRB_CMD_COMPLETION   33
+#define TRB_PORT_STATUS      34
 
 #define TRB_TYPE(t)     ((uint32_t)(t) << 10)
 #define TRB_GET_TYPE(c) (((c) >> 10) & 0x3f)
@@ -79,11 +97,35 @@ static uintptr_t db_base;        // doorbell array
 #define TRB_IDT         (1u << 6)    // immediate data
 #define COMP_CODE(s)    (((s) >> 24) & 0xff)
 
+// Completion codes
+#define CC_SUCCESS      1
+#define CC_BABBLE       3
+#define CC_TRANSACTION  4
+#define CC_STALL        6
+#define CC_SHORT        13
+#define CC_STOPPED      26
+#define CC_STOPPED_LEN  27
+#define CC_SPLIT        36
+
+// What a completion code means, for the log.
+static const char *cc_name(int cc) {
+    switch (cc) {
+    case CC_BABBLE:      return "babble";
+    case CC_TRANSACTION: return "transaction error";
+    case CC_STALL:       return "stall";
+    case 21:             return "event ring full";
+    case 23:             return "missed service";
+    case CC_SPLIT:       return "split transaction error";
+    default:             return "error";
+    }
+}
+
 typedef struct __attribute__((packed)) {
     uint32_t lo, hi, status, control;
 } trb_t;
 
-#define RING_TRBS  16
+#define RING_TRBS  16                // command + transfer rings (the last TRB is the link)
+#define EV_TRBS    128               // event ring: room for every endpoint's outstanding TRBs
 
 // --- non-cacheable DMA arena ------------------------------------------------
 // CRITICAL: mmu_set_noncached() marks whole 2 MiB MMU blocks non-cacheable, so
@@ -110,81 +152,54 @@ static void *dma_alloc(uint32_t size, uint32_t align) {
     return p;
 }
 
-// --- driver state -----------------------------------------------------------
-static uint64_t *dcbaa;
-static trb_t    *cmd_ring;
-static uint32_t  cmd_enq;
-static uint32_t  cmd_cycle;
-static trb_t    *event_ring;
-static uint32_t  event_deq;
-static uint32_t  event_cycle;
-static trb_t    *ep0_ring;
-static uint32_t  ep0_enq, ep0_cycle;
-static trb_t    *epint_ring;     // scratch during endpoint setup, then snapshotted
-static uint32_t  epint_enq, epint_cycle;
-static uint8_t  *dev_ctx;
-static uint8_t  *input_ctx;
-static int       ctx_size;       // 32 or 64
-static int       slot_id;
-static uint8_t  *report_buf;     // HID report DMA buffer (scratch during setup)
+static void zero(void *p, int n) { uint8_t *b = (uint8_t *)p; while (n-- > 0) *b++ = 0; }
 
-// Per-device interrupt-endpoint polling state. Snapshotted from the shared setup
-// scratch (slot_id / epint_ring / report_buf) at the end of each device's
-// enumeration so that configuring a second device (e.g. the mouse) cannot clobber
-// the first device's (the keyboard's) polling registers. The keyboard and mouse
-// interrupt endpoints post to the SAME event ring, so xhci_pump() demultiplexes
-// completions by (slot, endpoint DCI).
-typedef struct {
-    int      ready;
-    int      slot;
-    int      dci;
-    trb_t   *ring;
-    uint32_t enq, cyc;
-    uint8_t *buf;
-    int      len;        // interrupt transfer length (report size)
-} hid_ep_t;
-
-static hid_ep_t kbd_ep_st;
-static hid_ep_t mou_ep_st;
-static uint8_t  kbd_prev[8];
-
-// The keyboard's *control* endpoint, snapshotted for the same reason hid_ep_t
-// exists: address_device_on() hands each new device a fresh ep0_ring and leaves
-// it in the globals, so once a second device (the mouse) is enumerated the
-// globals no longer describe the keyboard. Setting the lock LEDs is a control
-// transfer to the keyboard, long after that, so its EP0 has to be kept.
-typedef struct {
-    int      ready;
-    int      slot;
-    int      iface;      // bInterfaceNumber: SET_REPORT is addressed per-interface
-    trb_t   *ring;
-    uint32_t enq, cyc;
-    uint8_t *led;        // 1-byte DMA buffer for the output report
-} ctrl_ep_t;
-
-static ctrl_ep_t kbd_ctrl;
-
-// Pending keyboard keys decoded by xhci_pump() (drained by getchar). Small FIFO
-// so a key decoded while servicing the ring for the mouse is not lost. Keys are
-// int, not char: F-keys and friends live above 0xFF (see usb_hid.h).
-#define KEY_FIFO_N 16
-static int      key_fifo[KEY_FIFO_N];
-static int      key_head, key_tail;
-
-// Accumulated mouse movement decoded by xhci_pump() (drained by xhci_mouse_poll).
-static int      mou_have, mou_btn, mou_dx, mou_dy, mou_wheel;
+// --- clock ------------------------------------------------------------------
+// Microsecond clock: the Pi's free-running system timer. The QEMU test harness
+// (drivers/test/xhci) overrides it, since its machine has no such timer.
+#ifndef XHCI_NOW_US
+#define XHCI_NOW_US() (*(volatile uint32_t *)0xFE003004UL)
+#endif
+static inline uint32_t now_us(void) { return XHCI_NOW_US(); }
 
 static void usleep(uint32_t us) {
-    volatile uint32_t *clo = (volatile uint32_t *)0xFE003004UL;
-    uint32_t t = *clo;
-    while (*clo - t < us) { }
+    uint32_t t = now_us();
+    while (now_us() - t < us) { }
 }
 
-static uint64_t pa(void *p) { return (uint64_t)(uintptr_t)p; }
+static uint64_t pa(const void *p) { return (uint64_t)(uintptr_t)p; }
 
 // Full system barrier: ensure prior memory writes (TRBs, contexts in the
 // non-cached arena) are globally visible before the following access.
 static inline void dsb(void) { __asm__ volatile("dsb sy" ::: "memory"); }
+
+// --- log lines --------------------------------------------------------------
+typedef struct { char b[160]; int n; } lbuf;
+static void lb_s(lbuf *l, const char *s) { while (*s && l->n < 156) l->b[l->n++] = *s++; }
+static void lb_d(lbuf *l, uint32_t v) {
+    char d[12]; int k = 0;
+    do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (k && l->n < 156) l->b[l->n++] = d[--k];
+}
+static void lb_x(lbuf *l, uint32_t v, int digits) {
+    for (int i = digits - 1; i >= 0 && l->n < 156; i--) l->b[l->n++] = "0123456789abcdef"[(v >> (4 * i)) & 15];
+}
+static void lb_end(lbuf *l) { l->b[l->n++] = '\n'; l->b[l->n] = 0; uart_puts(l->b); l->n = 0; }
+
+// Diagnostics worth persisting to the boot log were written (see xhci_take_log_news).
+static int      g_log_news;
+static uint32_t g_log_t;
+static void log_news(void) { g_log_news = 1; g_log_t = now_us(); }
+
+// --- driver state -------------------------------------------------------------
+static uint64_t *dcbaa;
+static trb_t    *cmd_ring;
+static uint32_t  cmd_enq, cmd_cycle;
+static trb_t    *event_ring;
+static uint32_t  event_deq, event_cycle;
+static int       ctx_size;       // 32 or 64
+static int       g_up;           // controller running
+static int       g_booted;       // boot enumeration done: new HID endpoints are armed at once
 
 // Ring a doorbell (slot 0 = command ring; slot N = device slot, target = DCI).
 // The DSB is essential: the TRB we just wrote lives in non-cached memory and the
@@ -196,23 +211,27 @@ static void ring_db(int slot, uint32_t target) {
     WR32(db_base + slot * 4, target);
 }
 
-// Poll the event ring for the next event TRB; returns 0 on timeout, else 1 and
-// fills *out. Advances the dequeue pointer and updates ERDP.
+// Take the next event TRB if there is one (never waits). Advances the dequeue
+// pointer and updates ERDP.
+static int poll_event(trb_t *out) {
+    trb_t *e = &event_ring[event_deq];
+    if ((e->control & TRB_CYCLE) != event_cycle) return 0;
+    out->lo = e->lo; out->hi = e->hi;
+    out->status = e->status; out->control = e->control;
+    if (++event_deq >= EV_TRBS) { event_deq = 0; event_cycle ^= TRB_CYCLE; }
+    uint64_t erdp = pa(&event_ring[event_deq]) | (1u << 3);  // EHB clear
+    WR32(rt_base + IR0_ERDP, (uint32_t)erdp);
+    WR32(rt_base + IR0_ERDP + 4, (uint32_t)(erdp >> 32));
+    return 1;
+}
+
+// Wait up to timeout_ms for the next event TRB; 0 on timeout.
 static int next_event(trb_t *out, int timeout_ms) {
     for (int i = 0; i < timeout_ms * 10; i++) {
-        trb_t *e = &event_ring[event_deq];
-        if ((e->control & TRB_CYCLE) == event_cycle) {
-            out->lo = e->lo; out->hi = e->hi;
-            out->status = e->status; out->control = e->control;
-            if (++event_deq >= RING_TRBS) { event_deq = 0; event_cycle ^= TRB_CYCLE; }
-            uint64_t erdp = pa(&event_ring[event_deq]) | (1u << 3);  // EHB clear
-            WR32(rt_base + IR0_ERDP, (uint32_t)erdp);
-            WR32(rt_base + IR0_ERDP + 4, (uint32_t)(erdp >> 32));
-            return 1;
-        }
+        if (poll_event(out)) return 1;
         usleep(100);
     }
-    return 0;
+    return poll_event(out);
 }
 
 // Enqueue a TRB on a transfer/command ring (with link-TRB wrap at the end).
@@ -235,13 +254,13 @@ static void ring_push(trb_t *ring, uint32_t *enq, uint32_t *cyc,
     }
 }
 
-// Issue a command TRB and wait for its completion event. Returns the slot id
-// from the completion (or completion code in low bits); <0 on error.
-// Route a stray transfer-event completion to the keyboard/mouse interrupt EP so a
-// HID report that lands while we wait for a command/control completion is decoded
-// and its endpoint re-armed (defined far below; forward-declared for the waits).
-static void handle_hid_event(int sid, int eid, int cc);
+// A transfer event that is not the one being waited for: HID reports land
+// whenever a key is pressed, including while we wait for a command or a
+// control/bulk transfer. Routed to the HID endpoint it belongs to (below).
+static void xfer_event(const trb_t *ev);
 
+// Issue a command TRB and wait for its completion event. Returns the slot id
+// from the completion; <0 on error.
 static int run_command(uint64_t param, uint32_t control) {
     // Remember the address of the command TRB we are about to enqueue. The
     // Command Completion Event echoes this pointer, so we can match the
@@ -251,8 +270,7 @@ static int run_command(uint64_t param, uint32_t control) {
     uint64_t my_trb = pa(&cmd_ring[cmd_enq]);
     ring_push(cmd_ring, &cmd_enq, &cmd_cycle, param, 0, control);
     ring_db(0, 0);
-    volatile uint32_t *clo = (volatile uint32_t *)0xFE003004UL;
-    uint32_t t0 = *clo;
+    uint32_t t0 = now_us();
     trb_t ev;
     // Poll in short slices, re-ringing the command doorbell between them. After
     // the command ring goes idle (following the previous command), a single
@@ -269,65 +287,37 @@ static int run_command(uint64_t param, uint32_t control) {
                 uart_hex("[XHCI] stale cmd comp ", (uint32_t)ev_trb);
                 continue;
             }
-            uart_dec("[XHCI] cmd us ", *clo - t0);
+            uint32_t dt = now_us() - t0;
+            if (dt > 20000) uart_dec("[XHCI] slow command, us ", dt);
             int cc = COMP_CODE(ev.status);
-            if (cc != 1) { uart_hex("[XHCI] cmd comp code ", cc); return -1; }
+            if (cc != CC_SUCCESS) {
+                lbuf l = { .n = 0 };
+                lb_s(&l, "[XHCI] command "); lb_d(&l, TRB_GET_TYPE(control));
+                lb_s(&l, " failed, code "); lb_d(&l, (uint32_t)cc);
+                lb_end(&l);
+                return -1;
+            }
             return (ev.control >> 24) & 0xff;     // slot id
         }
-        if (TRB_GET_TYPE(ev.control) == TRB_TRANSFER_EVENT)   // HID report arrived mid-command
-            handle_hid_event((ev.control >> 24) & 0xff, (ev.control >> 16) & 0x1f, COMP_CODE(ev.status));
+        if (TRB_GET_TYPE(ev.control) == TRB_TRANSFER_EVENT) xfer_event(&ev);
     }
     uart_puts("[XHCI] cmd timeout\n");
     uart_hex("[XHCI]   USBSTS: ", RD32(op_base + OP_USBSTS));
     uart_hex("[XHCI]   CRCR lo: ", RD32(op_base + OP_CRCR));
-    uart_hex("[XHCI]   PORTSC1: ", RD32(op_base + OP_PORTSC(1)));
     return -1;
 }
 
-// --- control transfer on EP0 ------------------------------------------------
-// Returns 0 on success, <0 on error. `buf` (in the arena) holds in/out data.
-static int control_xfer(uint8_t bmReqType, uint8_t bReq, uint16_t wValue,
-                        uint16_t wIndex, uint16_t wLength, void *buf) {
-    uint64_t setup = (uint64_t)bmReqType | ((uint64_t)bReq << 8) |
-                     ((uint64_t)wValue << 16) | ((uint64_t)wIndex << 32) |
-                     ((uint64_t)wLength << 48);
-    int in = (bmReqType & 0x80) != 0;
-
-    // Setup stage (immediate data).
-    uint32_t trt = wLength ? (in ? 3 : 2) : 0;       // transfer type
-    ring_push(ep0_ring, &ep0_enq, &ep0_cycle, setup, 8,
-              TRB_TYPE(TRB_SETUP) | TRB_IDT | (trt << 16));
-    // Data stage.
-    if (wLength)
-        ring_push(ep0_ring, &ep0_enq, &ep0_cycle, pa(buf), wLength,
-                  TRB_TYPE(TRB_DATA) | (in ? (1u << 16) : 0));
-    // Status stage (opposite direction, IOC).
-    ring_push(ep0_ring, &ep0_enq, &ep0_cycle, 0, 0,
-              TRB_TYPE(TRB_STATUS) | ((wLength && in) ? 0 : (1u << 16)) | TRB_IOC);
-
-    ring_db(slot_id, 1);                              // EP0 = DCI 1
-    trb_t ev;
-    // Drain until the Transfer Event, re-ringing the endpoint doorbell between
-    // polls (same lost-doorbell race as the command ring) and skipping any
-    // intervening events (e.g. Port Status Change).
-    for (int tries = 0; tries < 60; tries++) {        // ~3 s total
-        if (!next_event(&ev, 50)) {
-            ring_db(slot_id, 1);                       // nudge a possibly-stalled ring
-            continue;
-        }
-        if (TRB_GET_TYPE(ev.control) == TRB_TRANSFER_EVENT) {
-            int sid = (ev.control >> 24) & 0xff;
-            int eid = (ev.control >> 16) & 0x1f;
-            int cc  = COMP_CODE(ev.status);
-            if (sid == slot_id && eid == 1) {            // OUR EP0 completion
-                if (cc != 1 && cc != 13 /*short packet*/) { uart_hex("[XHCI] ctrl cc ", cc); return -1; }
-                return 0;
-            }
-            handle_hid_event(sid, eid, cc);              // a HID report mid-transfer - keep it alive
-        }
-    }
-    uart_puts("[XHCI] ctrl timeout\n");
-    return -1;
+// Get a halted or stuck endpoint going again: Reset Endpoint (Halted ->
+// Stopped) - or Stop Endpoint if a transfer is merely stuck - then move the
+// ring's dequeue pointer to where we enqueue next, dropping whatever failed.
+static void ep_recover(int slot, int dci, trb_t *ring, uint32_t enq, uint32_t cyc, int halted) {
+    if (!halted &&
+        run_command(0, TRB_TYPE(TRB_STOP_ENDPOINT) | ((uint32_t)dci << 16) | ((uint32_t)slot << 24)) < 0)
+        halted = 1;                              // Stop refused: it is halted after all
+    if (halted)
+        run_command(0, TRB_TYPE(TRB_RESET_ENDPOINT) | ((uint32_t)dci << 16) | ((uint32_t)slot << 24));
+    run_command(pa(&ring[enq]) | (cyc & 1),
+                TRB_TYPE(TRB_SET_TR_DEQUEUE) | ((uint32_t)dci << 16) | ((uint32_t)slot << 24));
 }
 
 // Slot/endpoint context field helpers (32 dwords each, ctx_size bytes apart).
@@ -392,7 +382,7 @@ static int xhci_start(void) {
     // DCBAA, command ring, event ring, scratchpad.
     dcbaa = dma_alloc((maxslots + 1) * 8, 64);
     cmd_ring = dma_alloc(RING_TRBS * sizeof(trb_t), 64);
-    event_ring = dma_alloc(RING_TRBS * sizeof(trb_t), 64);
+    event_ring = dma_alloc(EV_TRBS * sizeof(trb_t), 64);
     cmd_enq = 0; cmd_cycle = TRB_CYCLE;
     event_deq = 0; event_cycle = TRB_CYCLE;
 
@@ -419,7 +409,7 @@ static int xhci_start(void) {
     uint32_t *erst = dma_alloc(16, 64);
     erst[0] = (uint32_t)pa(event_ring);
     erst[1] = (uint32_t)(pa(event_ring) >> 32);
-    erst[2] = RING_TRBS;     // segment size
+    erst[2] = EV_TRBS;       // segment size
     erst[3] = 0;
     WR32(rt_base + IR0_ERSTSZ, 1);
     uint64_t erdp = pa(event_ring);
@@ -450,10 +440,10 @@ static int xhci_start(void) {
 #define PORTSC_CHANGES   (0x7fu << 17)    // CSC,PEC,WRC,OCC,PRC,PLC,CEC
 #define PORTSC_PRESERVE  (~(PORTSC_PED | PORTSC_CHANGES))
 
-// Reset a port and return 1 if a device is present and enabled.
-static int port_reset(int port) {
+// Reset a root port and return 1 if a device is present and enabled. force:
+// reset even an enabled port (recovering the device on it).
+static int port_reset(int port, int force) {
     uint32_t sc = RD32(op_base + OP_PORTSC(port));
-    uart_hex("[XHCI] PORTSC init  : ", sc);
     if (!(sc & PORTSC_CCS)) return 0;               // nothing connected
 
     // Ensure the port is powered.
@@ -465,7 +455,7 @@ static int port_reset(int port) {
 
     // A SuperSpeed (USB3) port enables itself in hardware on connect - it is
     // already in the Enabled state, no PR needed (and PR would be wrong).
-    if (sc & PORTSC_PED) {
+    if ((sc & PORTSC_PED) && !force) {
         uart_puts("[XHCI] port already enabled (SuperSpeed)\n");
         return 1;
     }
@@ -478,386 +468,300 @@ static int port_reset(int port) {
         if (sc & PORTSC_PRC) break;
         usleep(1000);
     }
-    uart_dec("[XHCI] PRC after ms : ", i);
-    uart_hex("[XHCI] PORTSC reset : ", sc);
 
     // Acknowledge the reset + connect changes (write 1 to clear them only).
     WR32(op_base + OP_PORTSC(port),
          (sc & PORTSC_PRESERVE) | PORTSC_PRC | PORTSC_CSC);
     usleep(20000);
     sc = RD32(op_base + OP_PORTSC(port));
-    uart_hex("[XHCI] PORTSC final : ", sc);
+    uart_hex("[XHCI] PORTSC after reset: ", sc);
     return (sc & PORTSC_PED) ? 1 : 0;
 }
 
-// Enable a slot and Address a device, leaving it in the global slot_id with a
-// fresh global ep0_ring / dev_ctx / input_ctx.
-//   root_port : VL805 root-hub port (1-based) the device's topology hangs off
-//   route     : route string (0 = directly on a root port; else parent hub's
-//               downstream port number, for a tier-1 device)
-//   speed     : 1=FS 2=LS 3=HS 4=SS
-//   tt_slot   : parent hub slot id (FS/LS device behind a HS hub) or 0 = no TT
-//   tt_port   : parent hub downstream port number (when tt_slot != 0)
-// Returns the new slot id, or 0 on failure.
-static int address_device_on(int root_port, uint32_t route, int speed,
-                             int tt_slot, int tt_port) {
+// ===========================================================================
+// Device table. Every enumerated device - hubs included - has an entry with its
+// place in the tree and its private pipes. An entry's controller structures
+// (contexts, EP0 ring) are allocated once and reused when a device that was
+// unplugged is replaced, so hot-plug does not eat the bump-only arena.
+// ===========================================================================
+#define XHCI_MAX_DEV 16
+
+typedef struct {
+    trb_t   *ep0_ring; uint32_t ep0_enq, ep0_cyc;
+    uint8_t *input_ctx, *dev_ctx;
+    trb_t   *in_ring;  uint32_t in_enq,  in_cyc;  int in_dci;     // mass-storage bulk pipes
+    trb_t   *out_ring; uint32_t out_enq, out_cyc; int out_dci;
+    int      max_dci;       // highest endpoint context in use (Configure Endpoint)
+    int      ttt;           // hub: TT think time
+    int      cfg_value;     // bConfigurationValue
+    int      tt_hs;         // hub: high speed, i.e. it has the TT for FS/LS children
+    int      dev_proto;     // bDeviceProtocol (hub: 1 single TT, 2 multiple TTs)
+    int      pgood;         // hub: power-on to power-good, ms
+    uint8_t  pfail[16];     // hub: failed bring-ups of the device on each port ...
+    uint32_t pnext[16];     // ... and when to try it again (now_us)
+    uint8_t  restarts[16];  // hub: recoveries of the device on each port ...
+    uint32_t restart_t[16]; // ... counted since this time
+    // Hub: its status-change endpoint (interrupt IN). The hub answers it when a
+    // port changes, with a bitmap (bit N = port N, bit 0 = the hub itself).
+    trb_t   *st_ring; uint32_t st_enq, st_cyc;
+    uint8_t *st_buf;
+    int      st_dci, st_len; // 0 = none: the hub's ports are polled instead
+    uint32_t st_bits;       // ports reported changed, not yet looked at
+    int      st_cc;         // the endpoint stopped with this completion code
+    int      unanswered;    // rescans in a row in which the hub did not answer
+    const char *recover;    // why it must be reset and enumerated again (0 = no need)
+    int      mtt;           // hub: its multiple transaction translators are in use
+    uint32_t up_t;          // when it was enumerated (now_us)
+    uint32_t polled_t;      // hub without a status endpoint: when its ports were last read
+} dev_priv;
+
+// Multi-TT hubs (a TT per port) are run in multi-TT mode, as Linux, Windows and
+// macOS do - unless a device behind one fails to come up in it (then a single
+// TT is used from then on).
+static int g_tt_multi = 1;
+static const char WHY_TT_SWITCH[] = "is enumerated again to use a single TT";
+
+static xhci_dev g_devs[XHCI_MAX_DEV];
+static dev_priv g_priv[XHCI_MAX_DEV];
+static int      g_dev_n;
+
+static const char *speed_name(int s) {
+    return s == 1 ? "FS" : s == 2 ? "LS" : s == 3 ? "HS" : s == 4 ? "SS" : "?";
+}
+
+// "1.3.2": the root port, then the port on each hub down to the device.
+static void lb_path(lbuf *l, int di) {
+    const xhci_dev *d = &g_devs[di];
+    lb_d(l, (uint32_t)d->root_port);
+    for (int k = 0; k < d->depth; k++) { lb_s(l, "."); lb_d(l, (d->route >> (4 * k)) & 0xF); }
+}
+
+static int dev_by_slot(int slot) {
+    for (int i = 0; i < g_dev_n; i++) if (g_devs[i].valid && g_devs[i].slot == slot) return i;
+    return -1;
+}
+
+// A free table entry, its pipes allocated (or reused) and cleared.
+static int dev_new(void) {
+    int i = -1;
+    for (int k = 0; k < g_dev_n; k++) if (!g_devs[k].valid) { i = k; break; }
+    if (i < 0) {
+        if (g_dev_n >= XHCI_MAX_DEV) { uart_puts("[USB] device table full\n"); return -1; }
+        i = g_dev_n++;
+    }
+    dev_priv *p = &g_priv[i];
+    if (!p->dev_ctx) {
+        p->dev_ctx   = dma_alloc(32 * ctx_size, 64);
+        p->input_ctx = dma_alloc(33 * ctx_size, 64);
+        p->ep0_ring  = dma_alloc(RING_TRBS * sizeof(trb_t), 64);
+    }
+    zero(p->dev_ctx, 32 * ctx_size);
+    zero(p->input_ctx, 33 * ctx_size);
+    zero(p->ep0_ring, RING_TRBS * sizeof(trb_t));
+    p->ep0_enq = 0; p->ep0_cyc = TRB_CYCLE;
+    p->in_ring = p->out_ring = 0; p->in_dci = p->out_dci = 0;
+    p->max_dci = 1; p->ttt = 0; p->cfg_value = 1; p->tt_hs = 0;
+    p->dev_proto = 0; p->pgood = 100;
+    zero(p->pfail, sizeof p->pfail); zero(p->pnext, sizeof p->pnext);
+    zero(p->restarts, sizeof p->restarts); zero(p->restart_t, sizeof p->restart_t);
+    p->st_dci = 0; p->st_len = 0; p->st_bits = 0; p->st_cc = 0;   // st_ring/st_buf are kept
+    p->unanswered = 0; p->recover = 0; p->mtt = 0; p->up_t = 0; p->polled_t = 0;
+    zero(&g_devs[i], sizeof g_devs[i]);
+    g_devs[i].parent = -1;
+    return i;
+}
+
+// The slot context for device di, as every Configure Endpoint needs it in full.
+static void fill_slot_ctx(int di, uint32_t *slot, int ctx_entries) {
+    const xhci_dev *d = &g_devs[di];
+    zero(slot, 32);
+    slot[0] = ((uint32_t)ctx_entries << 27) | ((uint32_t)d->speed << 20) | (d->route & 0xfffff);
+    slot[1] = ((uint32_t)d->root_port << 16);
+    if (d->tt_slot) {
+        slot[2] = (d->tt_slot & 0xff) | ((uint32_t)(d->tt_port & 0xff) << 8);
+        int tt = dev_by_slot(d->tt_slot);                        // its TT is one of several
+        if (tt >= 0 && g_priv[tt].mtt) slot[0] |= 1u << 25;     // MTT
+    }
+    if (d->is_hub) {
+        slot[0] |= 1u << 26;                                     // Hub
+        if (g_priv[di].mtt) slot[0] |= 1u << 25;                 // MTT
+        slot[1] |= (uint32_t)d->nports << 24;                    // Number of Ports
+        slot[2] |= (uint32_t)g_priv[di].ttt << 16;               // TT Think Time
+    }
+}
+
+// --- control transfers --------------------------------------------------------
+// Control transfer on device di's default pipe (EP0). Returns 0 on success, <0
+// on error. `buf` (in the arena) holds the data stage. A STALL (an unsupported
+// request - perfectly normal) or any other error halts EP0 in the controller,
+// and a transfer that never completes blocks it; either way EP0 is recovered
+// before returning, so the next request works.
+static int ctrl(int di, uint8_t bmReqType, uint8_t bReq, uint16_t wValue,
+                uint16_t wIndex, uint16_t wLength, void *buf) {
+    dev_priv *p = &g_priv[di];
+    int slot = g_devs[di].slot;
+    uint64_t setup = (uint64_t)bmReqType | ((uint64_t)bReq << 8) |
+                     ((uint64_t)wValue << 16) | ((uint64_t)wIndex << 32) |
+                     ((uint64_t)wLength << 48);
+    int in = (bmReqType & 0x80) != 0;
+
+    // Setup stage (immediate data).
+    uint32_t trt = wLength ? (in ? 3 : 2) : 0;       // transfer type
+    ring_push(p->ep0_ring, &p->ep0_enq, &p->ep0_cyc, setup, 8,
+              TRB_TYPE(TRB_SETUP) | TRB_IDT | (trt << 16));
+    // Data stage.
+    if (wLength)
+        ring_push(p->ep0_ring, &p->ep0_enq, &p->ep0_cyc, pa(buf), wLength,
+                  TRB_TYPE(TRB_DATA) | (in ? (1u << 16) : 0));
+    // Status stage (opposite direction, IOC).
+    ring_push(p->ep0_ring, &p->ep0_enq, &p->ep0_cyc, 0, 0,
+              TRB_TYPE(TRB_STATUS) | ((wLength && in) ? 0 : (1u << 16)) | TRB_IOC);
+
+    ring_db(slot, 1);                                 // EP0 = DCI 1
+    trb_t ev;
+    // Drain until our Transfer Event, re-ringing the doorbell between polls
+    // (the same lost-doorbell race as the command ring) and routing other
+    // events (HID reports) to their endpoints.
+    for (int tries = 0; tries < 60; tries++) {        // ~3 s total
+        if (!next_event(&ev, 50)) { ring_db(slot, 1); continue; }
+        if (TRB_GET_TYPE(ev.control) != TRB_TRANSFER_EVENT) continue;
+        int sid = (ev.control >> 24) & 0xff, eid = (ev.control >> 16) & 0x1f;
+        if (sid != slot || eid != 1) { xfer_event(&ev); continue; }
+        int cc = COMP_CODE(ev.status);
+        if (cc == CC_SUCCESS || cc == CC_SHORT) return 0;
+        if (cc != CC_STALL) {                             // a STALL is an answer, not a fault
+            lbuf l = { .n = 0 };
+            lb_s(&l, "[XHCI] control "); lb_x(&l, bmReqType, 2); lb_s(&l, "/"); lb_x(&l, bReq, 2);
+            lb_s(&l, " to "); lb_path(&l, di); lb_s(&l, " failed: "); lb_s(&l, cc_name(cc));
+            lb_s(&l, " ("); lb_d(&l, (uint32_t)cc); lb_s(&l, ")");
+            lb_end(&l);
+        }
+        ep_recover(slot, 1, p->ep0_ring, p->ep0_enq, p->ep0_cyc, 1);
+        return cc == CC_STALL ? -2 : -1;
+    }
+    lbuf l = { .n = 0 };
+    lb_s(&l, "[XHCI] control "); lb_x(&l, bmReqType, 2); lb_s(&l, "/"); lb_x(&l, bReq, 2);
+    lb_s(&l, " to "); lb_path(&l, di); lb_s(&l, " timed out");
+    lb_end(&l);
+    ep_recover(slot, 1, p->ep0_ring, p->ep0_enq, p->ep0_cyc, 0);
+    return -1;
+}
+
+// --- addressing ---------------------------------------------------------------
+// Enable a slot and Address device di (whose topology fields are filled in).
+// Returns the slot id, or 0 on failure.
+static int dev_address(int di) {
+    xhci_dev *d = &g_devs[di];
+    dev_priv *p = &g_priv[di];
     int sid = run_command(0, TRB_TYPE(TRB_ENABLE_SLOT));
     if (sid <= 0) { uart_puts("[XHCI] enable slot failed\n"); return 0; }
-    uart_dec("[XHCI] slot ", sid);
+    d->slot = sid;
+    dcbaa[sid] = pa(p->dev_ctx);
 
-    dev_ctx   = dma_alloc(32 * ctx_size, 64);
-    input_ctx = dma_alloc(33 * ctx_size, 64);
-    ep0_ring  = dma_alloc(RING_TRBS * sizeof(trb_t), 64);
-    ep0_enq = 0; ep0_cycle = TRB_CYCLE;
-    dcbaa[sid] = pa(dev_ctx);
+    int mps0 = (d->speed == 4) ? 512 : (d->speed == 3) ? 64 : 8;
 
-    int mps0 = (speed == 4) ? 512 : (speed == 3) ? 64 : 8;
-
-    uint32_t *icc = (uint32_t *)input_ctx;
+    uint32_t *icc = (uint32_t *)p->input_ctx;
     icc[1] = (1u << 0) | (1u << 1);                       // add slot + EP0
-    uint32_t *slot = slot_ctx(input_ctx + ctx_size);
-    slot[0] = (1u << 27) | ((uint32_t)speed << 20) | (route & 0xfffff);
-    slot[1] = (root_port << 16);
-    if (tt_slot)                                          // FS/LS behind a HS hub
-        slot[2] = (tt_slot & 0xff) | ((tt_port & 0xff) << 8);
-    uint32_t *ep0 = ep_ctx(input_ctx + ctx_size, 1);
+    uint32_t *slot = slot_ctx(p->input_ctx + ctx_size);
+    fill_slot_ctx(di, slot, 1);
+    uint32_t *ep0 = ep_ctx(p->input_ctx + ctx_size, 1);
     ep0[1] = (4u << 3) | ((uint32_t)mps0 << 16) | (3u << 1);
     ep0[4] = 8;                                           // Average TRB Length
-    uint64_t trp = pa(ep0_ring) | 1;                      // DCS=1
+    uint64_t trp = pa(p->ep0_ring) | 1;                   // DCS=1
     ep0[2] = (uint32_t)trp;
     ep0[3] = (uint32_t)(trp >> 32);
 
-    if (run_command(pa(input_ctx),
-                    TRB_TYPE(TRB_ADDRESS_DEVICE) | (1u << 9) | (sid << 24)) < 0) {
-        uart_puts("[XHCI] addr dev BSR=1 failed\n"); return 0;
+    // Two-step addressing (BSR=1 first) as before: some devices want the
+    // default-address request before SET_ADDRESS.
+    if (run_command(pa(p->input_ctx),
+                    TRB_TYPE(TRB_ADDRESS_DEVICE) | (1u << 9) | ((uint32_t)sid << 24)) < 0 ||
+        run_command(pa(p->input_ctx), TRB_TYPE(TRB_ADDRESS_DEVICE) | ((uint32_t)sid << 24)) < 0) {
+        uart_puts("[XHCI] address device failed\n");
+        run_command(0, TRB_TYPE(TRB_DISABLE_SLOT) | ((uint32_t)sid << 24));
+        dcbaa[sid] = 0;
+        return 0;
     }
-    if (run_command(pa(input_ctx), TRB_TYPE(TRB_ADDRESS_DEVICE) | (sid << 24)) < 0) {
-        uart_puts("[XHCI] address device failed\n"); return 0;
-    }
-    slot_id = sid;
-    uart_puts("[XHCI] device addressed\n");
     return sid;
 }
 
-// Update the currently-addressed device's EP0 Max Packet Size via an Evaluate
-// Context command. Needed after learning a full-speed device's real
-// bMaxPacketSize0 (it may be 8/16/32/64, but we address FS/LS at a provisional
-// 8). Reuses the device's input_ctx (still valid from address_device_on).
-static int evaluate_ep0_mps(int mps) {
-    uint32_t *icc = (uint32_t *)input_ctx;
+// Update device di's EP0 Max Packet Size (Evaluate Context). A full-speed
+// device may use 8/16/32/64; we address it at a provisional 8.
+static int evaluate_ep0_mps(int di, int mps) {
+    dev_priv *p = &g_priv[di];
+    uint32_t *icc = (uint32_t *)p->input_ctx;
     icc[0] = 0;
     icc[1] = (1u << 1);                          // evaluate EP0 (DCI 1) only
-    uint32_t *ep0 = ep_ctx(input_ctx + ctx_size, 1);
+    uint32_t *ep0 = ep_ctx(p->input_ctx + ctx_size, 1);
     ep0[1] = (ep0[1] & 0x0000ffffu) | ((uint32_t)mps << 16);   // MPS = bits 31:16
-    return run_command(pa(input_ctx),
-                       TRB_TYPE(TRB_EVALUATE_CONTEXT) | (slot_id << 24));
+    return run_command(pa(p->input_ctx),
+                       TRB_TYPE(TRB_EVALUATE_CONTEXT) | ((uint32_t)g_devs[di].slot << 24));
 }
 
 // Read the 18-byte device descriptor safely. A full-speed device may use an EP0
 // Max Packet Size larger than the provisional 8 we addressed it with; issuing an
-// 18-byte read against MPS 8 makes such a device babble (it answers in one big
-// packet). So fetch the first 8 bytes (always exactly one short reply), take the
-// real bMaxPacketSize0 from byte 7, correct EP0 for FS devices, then read the
-// full descriptor. `speed`: 1=FS 2=LS 3=HS 4=SS. Returns <0 on error.
-static int get_device_descriptor(uint8_t *buf, int speed) {
-    // Only full speed is ambiguous: LS is spec-fixed at 8, HS at 64, SS uses the
-    // 2^n encoding we already set — for those the provisional MPS is already right,
-    // so read straight through exactly as before (no extra traffic/timing change).
-    if (speed != 1)
-        return control_xfer(0x80, 6, (1 << 8), 0, 18, buf);
-    // Full speed: EP0 MPS may be 8/16/32/64 but we addressed at 8. Read 8 bytes
-    // first (always exactly one short reply), correct EP0, then read the full 18.
-    int r = control_xfer(0x80, 6, (1 << 8), 0, 8, buf);
+// 18-byte read against MPS 8 makes such a device babble. So fetch the first 8
+// bytes (always exactly one short reply), take the real bMaxPacketSize0 from
+// byte 7, correct EP0 for FS devices, then read the full descriptor.
+static int get_device_descriptor(int di, uint8_t *buf) {
+    int speed = g_devs[di].speed;
+    if (speed != 1) return ctrl(di, 0x80, 6, (1 << 8), 0, 18, buf);
+    int r = ctrl(di, 0x80, 6, (1 << 8), 0, 8, buf);
     if (r < 0) return r;
-    if (buf[7] >= 8 && buf[7] != 8) {
-        uart_dec("[XHCI] EP0 mps fixup ", buf[7]);
-        evaluate_ep0_mps(buf[7]);
-    }
-    return control_xfer(0x80, 6, (1 << 8), 0, 18, buf);
+    if (buf[7] > 8) evaluate_ep0_mps(di, buf[7]);
+    return ctrl(di, 0x80, 6, (1 << 8), 0, 18, buf);
 }
 
-// Configure an already-addressed device as a USB hub and find a device on one of
-// its downstream ports. `hub_slot`/`hub_speed`/`route`/`tt_slot`/`tt_port` are the
-// hub's own slot context (route and TT must be preserved when we re-write the
-// slot context to set the hub bit, or a 2nd-tier hub loses its route). Returns the
-// connected downstream port with *dspeed set; 0 if nothing is connected.
-// `skip_port` (0 = none) is a downstream port to ignore while scanning - used on
-// a second pass to find the OTHER device (e.g. the mouse) on a hub whose first
-// device (the keyboard) is already claimed. `first_time` does the one-shot hub
-// configuration (SET_CONFIG, mark-as-hub, power ports); on a rescan it is skipped
-// (the hub is already up) and the connection scan is brief.
-static int hub_enumerate(uint8_t *buf, int root_port, int hub_slot, int hub_speed,
-                         uint32_t route, int tt_slot, int tt_port,
-                         uint32_t skip_mask, int first_time,
-                         int *dport, int *dspeed) {
-    if (first_time) {
-        // Hub must be configured before its ports work.
-        if (control_xfer(0x00, 9, 1, 0, 0, buf) < 0) { uart_puts("[HUB] set config failed\n"); return 0; }
-    }
-    // Class hub descriptor (type 0x29): bNbrPorts, wHubCharacteristics, pwr-good.
-    if (control_xfer(0xA0, 6, (0x29 << 8), 0, 8, buf) < 0) { uart_puts("[HUB] get desc failed\n"); return 0; }
-    int nports   = buf[2];
-    int wHubChar = buf[3] | (buf[4] << 8);
-    int ttt      = (wHubChar >> 5) & 3;                   // TT think time
-    int pgood    = buf[5] * 2;                            // ms
-    uart_dec("[HUB] ports ", nports);
-    uart_hex("[HUB] wHubChar ", (uint32_t)wHubChar);
+// Scratch buffers for descriptors (arena), allocated at init.
+#define CFG_MAX   1024
+#define RDESC_MAX 1024
+static uint8_t *g_desc;          // device / hub descriptors, small replies
+static uint8_t *g_cfg;           // configuration descriptor
+static uint8_t *g_rdesc;         // HID report descriptor
 
-    if (first_time) {
-        // Tell the xHC this slot is a hub (route split transactions through it):
-        // Hub=1 (dword0 bit26), NumberOfPorts (dword1 24-31), TTT (dword2 16-17). Keep
-        // the hub's existing route string and TT so deeper hubs stay reachable.
-        uint32_t *icc = (uint32_t *)input_ctx;
-        icc[0] = 0; icc[1] = (1u << 0);                   // evaluate slot context only
-        uint32_t *slot = slot_ctx(input_ctx + ctx_size);
-        slot[0] = (1u << 27) | ((uint32_t)hub_speed << 20) | (1u << 26) | (route & 0xfffff);
-        slot[1] = (root_port << 16) | (nports << 24);
-        slot[2] = (ttt << 16) | (tt_slot ? ((tt_slot & 0xff) | ((tt_port & 0xff) << 8)) : 0);
-        if (run_command(pa(input_ctx), TRB_TYPE(TRB_CONFIGURE_EP) | (hub_slot << 24)) < 0)
-            uart_puts("[HUB] set-hub config_ep failed (continuing)\n");
+// ===========================================================================
+// HID: keyboards and pointers.
+// ===========================================================================
+#define MAX_HID          8
+#define HID_BUFSZ        256             // bytes per transfer buffer (>= any report)
+#define HID_TRBS         (RING_TRBS - 1) // usable TRBs per ring; one buffer each
+#define HID_LOG_REPORTS  6               // raw pointer reports logged per endpoint
+#define HID_MAX_ERRORS   20              // then the endpoint is given up on
+#ifndef XHCI_LOG_KBD_REPORTS
+#define XHCI_LOG_KBD_REPORTS 0           // log keyboard reports too (they are what is typed)
+#endif
 
-        // Power every downstream port.
-        uart_dec("[HUB] pwr-good ms ", pgood);
-        for (int p = 1; p <= nports; p++)
-            control_xfer(0x23, 3, 8 /*PORT_POWER*/, p, 0, buf);
-        usleep((pgood + 50) * 1000);
-    }
+enum { HM_NONE, HM_BOOT_KBD, HM_BOOT_MOUSE, HM_REPORT };
 
-    // Wait for a device to appear. On the first pass a downstream hub (e.g. a
-    // monitor's built-in hub) can take a while to assert a connection after its
-    // upstream port is powered, so poll for up to ~6 s. On a rescan the ports are
-    // already powered, so scan just briefly and skip the already-claimed port.
-    int max_tries = first_time ? 60 : 3;
-    int dp = 0;
-    for (int tries = 0; tries < max_tries && !dp; tries++) {
-        for (int p = 1; p <= nports; p++) {
-            if (skip_mask & (1u << p)) continue;
-            if (control_xfer(0xA3, 0, 0, p, 4, buf) < 0) continue;       // GET_STATUS
-            uint32_t st = buf[0] | (buf[1] << 8);
-            uint32_t ch = buf[2] | (buf[3] << 8);
-            if (tries % 10 == 0) {                                       // ~ every 1 s
-                uart_dec("[HUB] poll p", p);
-                uart_hex("  st", st); uart_hex("  ch", ch);
-            }
-            if (st & 1) {                                                // PORT_CONNECTION
-                dp = p;
-                uart_dec("[HUB] connected port ", p);
-                uart_hex("[HUB]   status ", st);
-                break;
-            }
-        }
-        if (!dp) usleep(100000);                                         // 100 ms
-    }
-    if (!dp) { uart_puts("[HUB] no downstream device\n"); return 0; }
+typedef struct {
+    int        used, mode;
+    int        dev, slot, dci, iface, ep_addr;
+    int        is_kbd, is_ptr;
+    hid_layout lay;                     // report protocol layout (HM_REPORT)
+    trb_t     *ring; uint32_t enq, cyc;
+    uint8_t   *bufs;                    // HID_TRBS x HID_BUFSZ: one per ring slot
+    int        len;                     // bytes asked for per transfer
+    int        depth;                   // transfers kept queued
+    int        need_reset, last_cc, errors, logged, led_fail;
+    uint32_t   reset_t;                 // last endpoint reset (rate limit)
+    uint32_t   fail_t;                  // first error since the last good transfer (0 = none)
+    int        spec_logged;             // reports with lock/F-keys logged
+    int        other_logged;            // reports nothing here decodes, logged
+    uint8_t    prev[8];                 // keyboard: the previous boot-format report
+    hid_pad_state pad;
+} hid_ep;
 
-    // Reset the connected port until it comes up ENABLED. A cheap multi-tier hub
-    // (e.g. the CrowView's internal hub) sometimes clears PORT_RESET without
-    // enabling the port: status reads back as connect+power but with neither the
-    // enable bit (bit1) nor a speed bit set. Proceeding then misreads the speed
-    // (defaults to FS) and Address Device fails with a transaction error. So retry
-    // the reset a few times, waiting for the enable bit, before giving up.
-    uint32_t st = 0;
-    for (int attempt = 0; attempt < 3; attempt++) {
-        control_xfer(0x23, 3, 4 /*PORT_RESET*/, dp, 0, buf);
-        for (int i = 0; i < 50; i++) {
-            usleep(10000);
-            if (control_xfer(0xA3, 0, 0, dp, 4, buf) < 0) continue;
-            st = buf[0] | (buf[1] << 8);
-            if (!(st & (1 << 4))) break;                  // PORT_RESET cleared
-        }
-        control_xfer(0x23, 1, 20 /*C_PORT_RESET*/, dp, 0, buf);
-        usleep(20000);                                    // let the port settle
-        control_xfer(0xA3, 0, 0, dp, 4, buf);
-        st = buf[0] | (buf[1] << 8);
-        if (st & (1 << 1)) break;                         // PORT_ENABLE set -> good
-        uart_hex("[HUB]   reset retry, status ", st);
-        usleep(50000);
-    }
-    uart_hex("[HUB]   post-reset ", st);
-    *dport  = dp;
-    *dspeed = (st & (1 << 10)) ? 3 : (st & (1 << 9)) ? 2 : 1;   // HS/LS/FS
-    uart_dec("[HUB] device on port ", dp);
-    uart_dec("[HUB]   speed ", *dspeed);
-    return dp;
-}
+static hid_ep g_hid[MAX_HID];
 
-// Configure the interrupt IN endpoint of the device currently addressed as
-// slot_id (its ep0_ring / input_ctx are the shared globals). Reads the config
-// descriptor, finds the HID interrupt IN endpoint, issues SET_CONFIG +
-// SET_PROTOCOL(boot) + Configure Endpoint, and fills *out with the polling state
-// (but does NOT prime it yet - priming is deferred until every device is set up,
-// so control transfers during a later device's enumeration are not confused by an
-// already-armed interrupt endpoint). *out_proto gets the boot protocol
-// (1=keyboard, 2=mouse). Returns 1 on success, 0 on failure.
-static int setup_int_endpoint(int dev_speed, uint32_t dev_route, int root_port,
-                              int dev_tt_slot, int dev_tt_port,
-                              hid_ep_t *out, int *out_proto) {
-    uint8_t *buf = dma_alloc(256, 64);
-    if (control_xfer(0x80, 6, (2 << 8), 0, 9, buf) < 0) return 0;
-    int tlen = buf[2] | (buf[3] << 8);
-    if (tlen > 256) tlen = 256;
-    if (control_xfer(0x80, 6, (2 << 8), 0, tlen, buf) < 0) return 0;
-
-    int ep_addr = 0, ep_mps = 8, ep_interval = 8, in_hid = 0, if_proto = 0, proto = 0;
-    int if_num = 0, hid_ifnum = 0;
-    for (int p = 0; p + 2 <= tlen; ) {
-        int blen = buf[p], btype = buf[p + 1];
-        if (blen < 2) break;
-        if (btype == 4) {                                      // interface
-            in_hid   = (buf[p + 5] == 3);
-            if_num   = buf[p + 2];                             // for SET_REPORT
-            if_proto = buf[p + 7];
-        } else if (btype == 5 && in_hid) {                     // endpoint
-            if ((buf[p + 2] & 0x80) && (buf[p + 3] & 3) == 3) {
-                ep_addr = buf[p + 2] & 0x0f;
-                ep_mps  = (buf[p + 4] | (buf[p + 5] << 8)) & 0x7ff;
-                ep_interval = buf[p + 6];
-                proto = if_proto;
-                hid_ifnum = if_num;
-                break;
-            }
-        }
-        p += blen;
-    }
-    if (!ep_addr) { uart_puts("[XHCI] no HID IN endpoint\n"); return 0; }
-    uart_dec("[XHCI] HID EP ", ep_addr);
-    uart_dec("[XHCI] HID proto ", proto);
-
-    // SET_CONFIGURATION 1, SET_PROTOCOL boot(0), SET_IDLE(0) = report only on
-    // change (indefinite). Boot keyboards need SET_IDLE(0) or they may follow a
-    // default idle rate that suppresses key-change interrupt reports.
-    if (control_xfer(0x00, 9, 1, 0, 0, buf) < 0) { uart_puts("[XHCI] SET_CONFIG failed\n"); return 0; }
-    control_xfer(0x21, 0x0b, 0, 0, 0, buf);                    // SET_PROTOCOL (boot)
-    control_xfer(0x21, 0x0a, 0, (uint16_t)hid_ifnum, 0, buf);  // SET_IDLE 0 (report on change)
-
-    int dci  = ep_addr * 2 + 1;                                // IN endpoint DCI
-    int rlen = ep_mps < 8 ? ep_mps : 8;                        // report size (kbd=8, mouse 3/4)
-    epint_ring = dma_alloc(RING_TRBS * sizeof(trb_t), 64);
-    epint_enq = 0; epint_cycle = TRB_CYCLE;
-    report_buf = dma_alloc(8, 64);
-
-    for (int i = 0; i < 33 * ctx_size; i++) input_ctx[i] = 0;
-    uint32_t *icc = (uint32_t *)input_ctx;
-    icc[1] = (1u << 0) | (1u << dci);                          // add slot + this EP
-    // Rebuild the FULL slot context (A0 is set, so it is evaluated): keep the
-    // device's route string / speed / TT, and bump Context Entries to this EP.
-    uint32_t *slot = slot_ctx(input_ctx + ctx_size);
-    slot[0] = (dci << 27) | ((uint32_t)dev_speed << 20) | (dev_route & 0xfffff);
-    slot[1] = (root_port << 16);
-    if (dev_tt_slot)
-        slot[2] = (dev_tt_slot & 0xff) | ((dev_tt_port & 0xff) << 8);
-    uint32_t *epi = ep_ctx(input_ctx + ctx_size, dci);
-    // xHCI endpoint Interval: the endpoint is serviced every 2^Interval
-    // microframes (125us each). For FULL/LOW-speed interrupt endpoints bInterval
-    // is in 1ms frames (= 8 microframes), so Interval = floor(log2(bInterval*8)),
-    // clamped to [3,10] (1ms..~16ms). The old code forced 1ms (interval=3) for
-    // EVERY HID device; a full-speed mouse tolerates that, but a LOW-speed keyboard
-    // behind the hub's transaction translator cannot be periodic-split-polled that
-    // fast - it delivered exactly one report then went silent. Honour bInterval.
-    int bint = ep_interval > 0 ? ep_interval : 8;             // frames; ~8ms default
-    int microframes = bint * 8;
-    int interval = 3;
-    while (interval < 10 && (1 << (interval + 1)) <= microframes) interval++;
-    epi[0] = ((uint32_t)interval << 16);
-    epi[1] = (7u << 3) | (ep_mps << 16) | (3u << 1);          // EP type 7 = interrupt IN
-    uint64_t itrp = pa(epint_ring) | 1;
-    epi[2] = (uint32_t)itrp;
-    epi[3] = (uint32_t)(itrp >> 32);
-    // Low 16 bits = Average TRB Length; high 16 bits = Max ESIT Payload (Lo). The
-    // Max ESIT Payload tells the scheduler how much bus time to RESERVE for this
-    // periodic endpoint each interval; left at 0 the controller reserves nothing,
-    // so a low-speed keyboard behind the hub TT gets serviced only intermittently
-    // (a full-speed mouse usually squeaks through). Reserve one packet per ESIT.
-    epi[4] = ep_mps | ((uint32_t)ep_mps << 16);              // avg TRB len | Max ESIT Payload
-
-    if (run_command(pa(input_ctx), TRB_TYPE(TRB_CONFIGURE_EP) | (slot_id << 24)) < 0) {
-        uart_puts("[XHCI] configure EP failed\n"); return 0;
-    }
-
-    out->ready = 1; out->slot = slot_id; out->dci = dci;
-    out->ring = epint_ring; out->enq = epint_enq; out->cyc = epint_cycle;
-    out->buf = report_buf; out->len = rlen;
-    if (out_proto) *out_proto = proto;
-
-    // Keep this device's EP0 if it is the keyboard. Setting the lock LEDs is a
-    // control transfer made much later, by which time the globals below will
-    // describe whatever was enumerated after it (typically the mouse).
-    if (proto == 1) {
-        kbd_ctrl.ready = 1;
-        kbd_ctrl.slot  = slot_id;
-        kbd_ctrl.iface = hid_ifnum;
-        kbd_ctrl.ring  = ep0_ring;
-        kbd_ctrl.enq   = ep0_enq;
-        kbd_ctrl.cyc   = ep0_cycle;
-        kbd_ctrl.led   = dma_alloc(4, 64);
-    }
-    return 1;
-}
-
-// Push the lock LEDs to the keyboard when they change. control_xfer works on the
-// global EP0 ring, so the keyboard's is swapped in for the duration and the
-// caller's put back - including the ring's advanced enqueue pointer, which must
-// be carried forward or the next transfer would reuse a TRB the controller owns.
-static void xhci_sync_leds(void) {
-    if (!kbd_ctrl.ready || !hid_leds_dirty()) return;
-
-    trb_t   *save_ring = ep0_ring;
-    uint32_t save_enq  = ep0_enq, save_cyc = ep0_cycle;
-    int      save_slot = slot_id;
-
-    ep0_ring = kbd_ctrl.ring; ep0_enq = kbd_ctrl.enq; ep0_cycle = kbd_ctrl.cyc;
-    slot_id  = kbd_ctrl.slot;
-
-    kbd_ctrl.led[0] = (uint8_t)hid_leds();
-    // SET_REPORT (class, interface): wValue = report type 2 (Output) << 8 | id 0
-    int r = control_xfer(0x21, 0x09, 0x0200, (uint16_t)kbd_ctrl.iface, 1, kbd_ctrl.led);
-
-    kbd_ctrl.enq = ep0_enq; kbd_ctrl.cyc = ep0_cycle;
-    ep0_ring = save_ring; ep0_enq = save_enq; ep0_cycle = save_cyc;
-    slot_id  = save_slot;
-
-    if (r == 0) hid_leds_ack();            // a failure simply retries next poll
-}
-
-// Route a freshly configured HID endpoint to the keyboard or mouse slot by its
-// boot protocol: 1 = keyboard, 2 = mouse. Anything else (notably a touchpad that
-// only implements the HID report protocol and reports bInterfaceProtocol 0) is
-// NOT a boot device, so we ignore it rather than let it clobber a real keyboard
-// or mouse slot (the CrowView touchpad reports proto 0 and used to overwrite the
-// keyboard). Returns 1 if claimed.
-static int claim_hid(hid_ep_t *ep, int proto) {
-    if (proto == 1) { kbd_ep_st = *ep; uart_puts("[XHCI] keyboard found\n"); return 1; }
-    if (proto == 2) { mou_ep_st = *ep; uart_puts("[XHCI] mouse found\n");    return 1; }
-    uart_dec("[XHCI] ignoring non-boot HID, proto ", proto);
-    return 0;
-}
-
-// Prime an interrupt endpoint with `n` outstanding transfers. Several matter for
-// the low-speed keyboard: its initial report completes during the idle gap before
-// the REPL starts pumping, and if that drains the ring to EMPTY the VL805 does not
-// reliably resume polling when a single TRB is later re-queued - the endpoint goes
-// silent (exactly the "one completion then nothing" we see). Keeping the ring
-// non-empty makes the controller keep servicing it. All TRBs share e->buf; reports
-// are milliseconds apart and we pump continuously, so we never miss one.
-static void hid_prime_n(hid_ep_t *e, int n) {
-    for (int i = 0; i < n; i++)
-        ring_push(e->ring, &e->enq, &e->cyc, pa(e->buf), e->len,
-                  TRB_TYPE(TRB_NORMAL) | TRB_IOC);
-    ring_db(e->slot, e->dci);
-}
-static void hid_prime(hid_ep_t *e) { hid_prime_n(e, 1); }
-
-// Re-arm an interrupt endpoint after a completed transfer.
-static void hid_rearm(hid_ep_t *e) {
-    ring_push(e->ring, &e->enq, &e->cyc, pa(e->buf), e->len,
-              TRB_TYPE(TRB_NORMAL) | TRB_IOC);
-    ring_db(e->slot, e->dci);
-}
+// Decoded keys (drained by xhci_kbd_getchar). Keys are int: F-keys and friends
+// live above 0xFF (see usb_hid.h).
+#define KEY_FIFO_N 32
+static int key_fifo[KEY_FIFO_N];
+static int key_head, key_tail;
 
 static void key_push(int c) {
     if (!c) return;
     int nt = (key_tail + 1) % KEY_FIFO_N;
-    if (nt == key_head) return;                  // full: drop oldest-avoiding, just drop new
+    if (nt == key_head) return;                  // full: drop the new key
     key_fifo[key_tail] = c; key_tail = nt;
 }
 static int key_pop(void) {
@@ -867,383 +771,1179 @@ static int key_pop(void) {
     return c;
 }
 
-// Drain every currently-available transfer event, routing each completion to the
-// keyboard or mouse interrupt endpoint by (slot, DCI) - both post to the single
-// shared event ring, so this demux is what lets two HID devices coexist. Decoded
-// keys go to key_fifo; mouse movement accumulates in mou_*. Also re-rings idle
-// doorbells to survive the VL805 lost-doorbell race (see run_command).
-// Route one transfer-event completion to the keyboard or mouse interrupt
-// endpoint by (slot, DCI), decoding + re-arming it. Shared by xhci_pump and the
-// bulk-transfer wait, so a HID report that lands mid-bulk-transfer is not lost.
-static void handle_hid_event(int sid, int eid, int cc) {
-    if (kbd_ep_st.ready && sid == kbd_ep_st.slot && eid == kbd_ep_st.dci) {
-        if (cc == 1 || cc == 13)
-            key_push(hid_report_key(kbd_ep_st.buf, kbd_prev,
-                                    *(volatile uint32_t *)0xFE003004UL));
-        hid_rearm(&kbd_ep_st);
-    } else if (mou_ep_st.ready && sid == mou_ep_st.slot && eid == mou_ep_st.dci) {
-        if (cc == 1 || cc == 13) {
-            int b, dx, dy, w;
-            if (hid_mouse_decode(mou_ep_st.buf, mou_ep_st.len, &b, &dx, &dy, &w)) {
-                mou_btn = b; mou_dx += dx; mou_dy += dy; mou_wheel += w; mou_have = 1;
-            }
-        }
-        hid_rearm(&mou_ep_st);
-    }
+// Pointer state, accumulated from every pointer (drained by xhci_mouse_poll).
+static int ptr_have, ptr_btn, ptr_dx, ptr_dy, ptr_wheel;
+static int ptr_abs_have, ptr_ax, ptr_ay;
+
+static void ptr_rel(int btn, int dx, int dy, int wheel) {
+    ptr_btn = btn; ptr_dx += dx; ptr_dy += dy; ptr_wheel += wheel; ptr_have = 1;
+}
+static void ptr_abs(int btn, int x, int y, int wheel) {
+    ptr_btn = btn; ptr_ax = x; ptr_ay = y; ptr_wheel += wheel; ptr_abs_have = 1;
 }
 
-static void xhci_pump(void) {
-    static uint32_t idle = 0;
-    trb_t ev;
-    int got = 0;
-    while (next_event(&ev, 1)) {
-        if (TRB_GET_TYPE(ev.control) != TRB_TRANSFER_EVENT) continue;
-        got = 1;
-        int sid = (ev.control >> 24) & 0xff;
-        int eid = (ev.control >> 16) & 0x1f;
-        int cc  = COMP_CODE(ev.status);
-        handle_hid_event(sid, eid, cc);
-    }
-    if (got) idle = 0;
-    else if (++idle >= 64) {
-        idle = 0;
-        if (kbd_ep_st.ready) ring_db(kbd_ep_st.slot, kbd_ep_st.dci);
-        if (mou_ep_st.ready) ring_db(mou_ep_st.slot, mou_ep_st.dci);
-    }
+static void lb_hid(lbuf *l, const hid_ep *h) {
+    lb_s(l, "[HID] "); lb_path(l, h->dev); lb_s(l, " if"); lb_d(l, (uint32_t)h->iface);
 }
 
-// ===========================================================================
-// Generic device table + recursive enumeration (Phase 2). Every enumerated
-// device is recorded with its topology and first-interface class; each device's
-// EP0 pipe + contexts are snapshotted so control/bulk transfers can target it
-// later (the globals only ever describe the most-recently-addressed device).
-// ===========================================================================
-#define XHCI_MAX_DEV 12    // hub + keyboard + mouse + several sticks (freed slots reused)
-
-static xhci_dev g_devs[XHCI_MAX_DEV];
-static int      g_dev_n;
-
-static int g_enum_hub_port;   // downstream hub port being enumerated now (0 = root)
-// Onboard hub topology, captured when it is first scanned, so a hot-plug rescan
-// can re-drive its ports without re-walking the whole tree.
-static int g_ihub_valid, g_ihub_slot, g_ihub_speed, g_ihub_root_port,
-           g_ihub_tt_slot, g_ihub_tt_port;
-static uint32_t g_ihub_route;
-
-// Per-device private pipe state, parallel to g_devs.
-typedef struct {
-    trb_t   *ep0_ring; uint32_t ep0_enq, ep0_cyc;
-    uint8_t *input_ctx, *dev_ctx;
-    trb_t   *in_ring;  uint32_t in_enq,  in_cyc;  int in_dci;
-    trb_t   *out_ring; uint32_t out_enq, out_cyc; int out_dci;
-} dev_priv;
-static dev_priv g_priv[XHCI_MAX_DEV];
-
-static int ep_addr_dci(int ep_addr) { return (ep_addr & 0x0f) * 2 + ((ep_addr & 0x80) ? 1 : 0); }
-
-// Record the currently-addressed device (globals describe it) with the given
-// topology + interface class. Snapshots its EP0 pipe and contexts.
-static int record_dev(int root_port, uint32_t route, int speed, int tt_slot, int tt_port,
-                      int ifnum, int cls, int subcls, int proto) {
-    int i = -1;                                   // reuse a freed (unplugged) slot first
-    for (int k = 0; k < g_dev_n; k++) if (!g_devs[k].valid) { i = k; break; }
-    if (i < 0) { if (g_dev_n >= XHCI_MAX_DEV) return -1; i = g_dev_n++; }
-    xhci_dev *d = &g_devs[i];
-    d->slot = slot_id; d->speed = speed; d->root_port = root_port; d->route = route;
-    d->tt_slot = tt_slot; d->tt_port = tt_port; d->ifnum = ifnum;
-    d->cls = (uint8_t)cls; d->subcls = (uint8_t)subcls; d->proto = (uint8_t)proto;
-    d->hub_port = g_enum_hub_port;
-    d->bulk_in = d->bulk_out = d->bulk_mps = 0;
-    d->valid = 1;
-    dev_priv *p = &g_priv[i];
-    p->ep0_ring = ep0_ring; p->ep0_enq = ep0_enq; p->ep0_cyc = ep0_cycle;
-    p->input_ctx = input_ctx; p->dev_ctx = dev_ctx;
-    p->in_ring = 0; p->out_ring = 0; p->in_dci = 0; p->out_dci = 0;
-    uart_dec("[USB] dev slot=", slot_id);
-    uart_hex("[USB]   class ", ((uint32_t)cls << 16) | ((uint32_t)subcls << 8) | proto);
-    return i;
-}
-
-static int find_priv(int slot) {
-    for (int i = 0; i < g_dev_n; i++) if (g_devs[i].valid && g_devs[i].slot == slot) return i;
-    return -1;
-}
-
-// Read the config descriptor of the currently-addressed device and extract its
-// FIRST interface's class/subclass/protocol + interface number. For a
-// mass-storage interface (class 8) also find the bulk IN/OUT endpoint addresses
-// and max packet size. Returns 0 on success (fields filled), <0 on error.
-static int probe_iface(int *cls, int *subcls, int *proto, int *ifnum,
-                       int *bulk_in, int *bulk_out, int *bulk_mps) {
-    uint8_t *buf = dma_alloc(256, 64);
-    if (control_xfer(0x80, 6, (2 << 8), 0, 9, buf) < 0) return -1;       // config desc header
-    int tlen = buf[2] | (buf[3] << 8);
-    if (tlen > 256) tlen = 256;
-    if (control_xfer(0x80, 6, (2 << 8), 0, tlen, buf) < 0) return -1;
-
-    int c = 0, s = 0, pr = 0, ifn = 0, have_if = 0;
-    int bi = 0, bo = 0, bm = 0, in_msc = 0;
-    for (int p = 0; p + 2 <= tlen; ) {
-        int blen = buf[p], btype = buf[p + 1];
-        if (blen < 2) break;
-        if (btype == 4) {                              // interface descriptor
-            if (!have_if) {                            // first interface wins
-                ifn = buf[p + 2]; c = buf[p + 5]; s = buf[p + 6]; pr = buf[p + 7];
-                have_if = 1;
-            }
-            in_msc = (buf[p + 5] == 0x08);             // scan THIS interface's bulk eps
-        } else if (btype == 5 && in_msc) {             // endpoint descriptor
-            int eaddr = buf[p + 2];
-            int etype = buf[p + 3] & 3;                // 2 = bulk
-            int emps  = (buf[p + 4] | (buf[p + 5] << 8)) & 0x7ff;
-            if (etype == 2) {
-                if (eaddr & 0x80) bi = eaddr; else bo = eaddr;
-                if (!bm) bm = emps;
-            }
-        }
-        p += blen;
-    }
-    if (!have_if) return -1;
-    if (cls)      *cls = c;
-    if (subcls)   *subcls = s;
-    if (proto)    *proto = pr;
-    if (ifnum)    *ifnum = ifn;
-    if (bulk_in)  *bulk_in = bi;
-    if (bulk_out) *bulk_out = bo;
-    if (bulk_mps) *bulk_mps = bm;
+static hid_ep *hid_find(int slot, int dci) {
+    for (int i = 0; i < MAX_HID; i++)
+        if (g_hid[i].used && g_hid[i].slot == slot && g_hid[i].dci == dci) return &g_hid[i];
     return 0;
 }
 
-// Handle a just-addressed leaf device (globals describe it). Record it, and if it
-// is a HID boot device set up + claim its interrupt endpoint (keyboard/mouse), as
-// before. Mass storage is left addressed for the MSC layer (Phase 3).
-static void handle_leaf(int root_port, uint32_t route, int speed, int tt_slot, int tt_port) {
-    int cls = 0, subcls = 0, proto = 0, ifn = 0, bi = 0, bo = 0, bm = 0;
-    if (probe_iface(&cls, &subcls, &proto, &ifn, &bi, &bo, &bm) < 0) {
-        uart_puts("[USB] probe_iface failed\n"); return;
+// Queue n transfers, each into the buffer that belongs to its ring slot.
+static void hid_arm(hid_ep *h, int n) {
+    for (int i = 0; i < n; i++) {
+        uint8_t *buf = h->bufs + h->enq * HID_BUFSZ;
+        ring_push(h->ring, &h->enq, &h->cyc, pa(buf), (uint32_t)h->len, TRB_TYPE(TRB_NORMAL) | TRB_IOC);
     }
-    int di = record_dev(root_port, route, speed, tt_slot, tt_port, ifn, cls, subcls, proto);
-    if (cls == 0x08 && di >= 0) {                       // remember bulk eps for the MSC layer
-        g_devs[di].bulk_in  = bi;
-        g_devs[di].bulk_out = bo;
-        g_devs[di].bulk_mps = bm;
-        uart_hex("[USB]   MSC subcls/proto ", ((uint32_t)subcls << 8) | proto);
-        uart_dec("[USB]   bulk IN  ", bi);
-        uart_dec("[USB]   bulk OUT ", bo);
-        uart_dec("[USB]   bulk MPS ", bm);
+    ring_db(h->slot, (uint32_t)h->dci);
+}
+
+// Lock keys and F-keys in a keyboard report (boot format), as usage codes:
+// they reveal nothing typed, and they show what a laptop keyboard's Fn
+// combinations really send (Fn+F12 = NumLock, F12, or both?). First 20 only.
+#define HID_LOG_SPECIAL 20
+static void log_special_keys(hid_ep *h, const uint8_t b[8], const uint8_t prev[8]) {
+    if (h->spec_logged >= HID_LOG_SPECIAL) return;
+    int changed = 0;
+    for (int i = 0; i < 8; i++) if (b[i] != prev[i]) changed = 1;
+    if (!changed) return;
+    lbuf l = { .n = 0 };
+    int any = 0;
+    for (int i = 2; i < 8; i++) {
+        uint8_t kc = b[i];
+        if (kc == 0x39 || (kc >= 0x3A && kc <= 0x48) || kc == 0x53 || (kc >= 0x68 && kc <= 0x73)) {
+            if (!any) { lb_hid(&l, h); lb_s(&l, " lock/F-keys down:"); any = 1; }
+            lb_s(&l, " "); lb_x(&l, kc, 2);
+        }
     }
-    if (cls == 3) {                                    // HID: keyboard / mouse
-        hid_ep_t ep; int hproto = 0;
-        if (setup_int_endpoint(speed, route, root_port, tt_slot, tt_port, &ep, &hproto))
-            claim_hid(&ep, hproto);
+    if (!any) return;
+    lb_s(&l, " (modifiers "); lb_x(&l, b[0], 2); lb_s(&l, ")");
+    lb_end(&l);
+    h->spec_logged++;
+    log_news();
+}
+
+static void hid_deliver(hid_ep *h, const uint8_t *r, int n) {
+    // Log the first few reports of a pointer (what a touchpad really sends is
+    // the first thing to look at if it misbehaves). Keyboards only say that
+    // they report - their reports are what the user types.
+    int raw = h->is_ptr || XHCI_LOG_KBD_REPORTS;
+    if (h->logged < (raw ? HID_LOG_REPORTS : 1)) {
+        lbuf l = { .n = 0 };
+        lb_hid(&l, h);
+        if (raw) {
+            lb_s(&l, " report:");
+            for (int i = 0; i < n && i < 24; i++) { lb_s(&l, " "); lb_x(&l, r[i], 2); }
+        } else {
+            lb_s(&l, " keyboard reports arrive");
+        }
+        lb_end(&l);
+        h->logged++;
+        log_news();
+    }
+    uint32_t t = now_us();
+    if (h->mode == HM_BOOT_KBD) {
+        uint8_t b[8] = { 0 };
+        for (int i = 0; i < n && i < 8; i++) b[i] = r[i];
+        log_special_keys(h, b, h->prev);
+        key_push(hid_report_key(b, h->prev, t));
+    } else if (h->mode == HM_BOOT_MOUSE) {
+        int btn, dx, dy, w;
+        if (hid_mouse_decode(r, n, &btn, &dx, &dy, &w)) ptr_rel(btn, dx, dy, w);
+    } else if (h->mode == HM_REPORT) {
+        uint8_t b[8];
+        int used = 0;
+        if (hid_decode_kbd(&h->lay, r, n, b)) {
+            log_special_keys(h, b, h->prev);
+            key_push(hid_report_key(b, h->prev, t));
+            used = 1;
+        }
+        hid_ptr_report p;
+        if (hid_decode_ptr(&h->lay, r, n, &p)) {
+            if (h->lay.ptr.kind == HID_PTR_REL)      ptr_rel(p.btn, p.x, p.y, p.wheel);
+            else if (h->lay.ptr.kind == HID_PTR_ABS) ptr_abs(p.btn, p.x, p.y, p.wheel);
+            else { int dx, dy; hid_pad_motion(&h->pad, &p, &dx, &dy); ptr_rel(p.btn, dx, dy, p.wheel); }
+            used = 1;
+        }
+        // A report nothing here decodes - e.g. the media / Fn-key collection
+        // many keyboards report on their second interface: log the first few.
+        if (!used && h->other_logged < 10) {
+            lbuf l = { .n = 0 };
+            lb_hid(&l, h); lb_s(&l, " other report:");
+            for (int i = 0; i < n && i < 16; i++) { lb_s(&l, " "); lb_x(&l, r[i], 2); }
+            lb_end(&l);
+            h->other_logged++;
+            log_news();
+        }
     }
 }
 
-static void scan_hub(int hub_slot, int hub_speed, uint32_t hub_route,
-                     int hub_tt_slot, int hub_tt_port, int root_port, int depth,
-                     uint8_t *buf);
+static int hub_status_event(int sid, int eid, const trb_t *ev);
 
-// Address + descend into the device the globals point at (buf holds its device
-// descriptor). A hub is scanned recursively; a leaf is handled.
-static void handle_device(int root_port, uint32_t route, int speed,
-                          int tt_slot, int tt_port, int depth, uint8_t *buf) {
-    if (buf[4] == 0x09) {                              // hub
-        record_dev(root_port, route, speed, tt_slot, tt_port, 0, 0x09, 0, 0);
-        scan_hub(slot_id, speed, route, tt_slot, tt_port, root_port, depth, buf);
+static void xfer_event(const trb_t *ev) {
+    int sid = (ev->control >> 24) & 0xff, eid = (ev->control >> 16) & 0x1f;
+    int cc = COMP_CODE(ev->status);
+    if (hub_status_event(sid, eid, ev)) return;      // a hub reporting port changes
+    hid_ep *h = hid_find(sid, eid);
+    if (!h) return;                                  // e.g. a stopped EP0 transfer
+    if (cc == CC_SUCCESS || cc == CC_SHORT) {
+        uint64_t tp = (uint64_t)ev->lo | ((uint64_t)ev->hi << 32), base = pa(h->ring);
+        int idx = tp >= base ? (int)((tp - base) / sizeof(trb_t)) : -1;
+        int got = h->len - (int)(ev->status & 0xffffff);
+        if (got < 0) got = 0;
+        h->fail_t = 0;
+        if (idx >= 0 && idx < HID_TRBS) hid_deliver(h, h->bufs + idx * HID_BUFSZ, got);
+        hid_arm(h, 1);
+    } else if (cc != CC_STOPPED && cc != CC_STOPPED_LEN) {
+        // The endpoint is halted now: reset it from the pump (not here - this
+        // may run inside a command wait, and recovery issues commands itself).
+        h->errors++; h->last_cc = cc; h->need_reset = 1;
+        if (!h->fail_t) h->fail_t = now_us() | 1;
+        if (h->errors <= 5) {
+            lbuf l = { .n = 0 };
+            lb_hid(&l, h); lb_s(&l, " transfer error: "); lb_s(&l, cc_name(cc));
+            lb_s(&l, " ("); lb_d(&l, (uint32_t)cc); lb_s(&l, ")");
+            lb_end(&l);
+            log_news();
+        }
+    }
+}
+
+// Reset a halted HID endpoint: controller side (Reset Endpoint + dequeue) and,
+// after a STALL, device side too (CLEAR_FEATURE(ENDPOINT_HALT)), then queue
+// transfers again. Other errors (babble, transaction errors - typically a
+// device being unplugged) leave the device's endpoint running, and asking a
+// vanished device anything would only time out.
+static void hid_reset(hid_ep *h) {
+    h->need_reset = 0;
+    h->reset_t = now_us();
+    if (h->errors > HID_MAX_ERRORS) {
+        lbuf l = { .n = 0 };
+        lb_hid(&l, h); lb_s(&l, " keeps failing - giving up on it");
+        lb_end(&l);
+        if (h->is_kbd) hid_release_all();
+        h->used = 0;
+        return;
+    }
+    ep_recover(h->slot, h->dci, h->ring, h->enq, h->cyc, 1);
+    if (h->last_cc == CC_STALL)
+        ctrl(h->dev, 0x02, 1 /*CLEAR_FEATURE*/, 0 /*ENDPOINT_HALT*/, (uint16_t)h->ep_addr, 0, 0);
+    hid_arm(h, h->depth);
+}
+
+// One HID interface, from the configuration descriptor.
+typedef struct { int ifnum, sub, proto, ep_addr, mps, interval, rdlen; } hid_if;
+
+// Decide how to talk to a HID interface and set it up (device side). Fills
+// *h (minus the controller endpoint). Returns 1 if it is a keyboard/pointer.
+static int hid_probe(int di, const hid_if *f, hid_ep *h) {
+    zero(h, sizeof *h);
+    h->dev = di; h->slot = g_devs[di].slot; h->iface = f->ifnum; h->ep_addr = f->ep_addr;
+    lbuf l = { .n = 0 };
+
+    // A boot keyboard/mouse: switch it to the boot protocol (addressed to ITS
+    // interface) and use the fixed boot report format.
+    if (f->sub == 1 && (f->proto == 1 || f->proto == 2) &&
+        ctrl(di, 0x21, 0x0B /*SET_PROTOCOL*/, 0 /*boot*/, (uint16_t)f->ifnum, 0, 0) == 0) {
+        h->mode = f->proto == 1 ? HM_BOOT_KBD : HM_BOOT_MOUSE;
     } else {
-        handle_leaf(root_port, route, speed, tt_slot, tt_port);
+        // Report protocol (the default after reset): learn the report format
+        // from the report descriptor.
+        int rl = f->rdlen > 0 ? f->rdlen : 256;
+        if (rl > RDESC_MAX) rl = RDESC_MAX;
+        zero(g_rdesc, rl);
+        if (ctrl(di, 0x81, 6, (0x22 << 8), (uint16_t)f->ifnum, (uint16_t)rl, g_rdesc) == 0 &&
+            hid_parse(g_rdesc, rl, &h->lay))
+            h->mode = HM_REPORT;
+        // Log the descriptor itself: it is what a misbehaving touchpad needs.
+        lb_s(&l, "[HID] "); lb_path(&l, di); lb_s(&l, " if"); lb_d(&l, (uint32_t)f->ifnum);
+        lb_s(&l, " report descriptor ("); lb_d(&l, (uint32_t)rl); lb_s(&l, " bytes):"); lb_end(&l);
+        for (int i = 0; i < rl && i < 512; i += 32) {
+            lb_s(&l, "[HID]  ");
+            for (int k = i; k < rl && k < i + 32; k++) { lb_s(&l, " "); lb_x(&l, g_rdesc[k], 2); }
+            lb_end(&l);
+        }
+    }
+
+    lb_s(&l, "[HID] "); lb_path(&l, di); lb_s(&l, " if"); lb_d(&l, (uint32_t)f->ifnum);
+    lb_s(&l, " (subclass "); lb_d(&l, (uint32_t)f->sub); lb_s(&l, " protocol "); lb_d(&l, (uint32_t)f->proto);
+    lb_s(&l, "): ");
+    if (h->mode == HM_BOOT_KBD)       { h->is_kbd = 1; lb_s(&l, "boot keyboard"); }
+    else if (h->mode == HM_BOOT_MOUSE) { h->is_ptr = 1; lb_s(&l, "boot mouse"); }
+    else if (h->mode == HM_REPORT) {
+        h->is_kbd = h->lay.kbd.present;
+        h->is_ptr = h->lay.ptr.kind != HID_PTR_NONE;
+        char d[120]; hid_layout_describe(&h->lay, d, sizeof d);
+        lb_s(&l, d);
+    } else lb_s(&l, "no keyboard or pointer here - ignored");
+    lb_end(&l);
+    if (h->mode == HM_NONE) return 0;
+
+    // Keyboards report on change only (SET_IDLE 0); harmless if refused.
+    if (h->is_kbd) ctrl(di, 0x21, 0x0A /*SET_IDLE*/, 0, (uint16_t)f->ifnum, 0, 0);
+
+    h->dci = (f->ep_addr & 0x0f) * 2 + 1;           // IN endpoint
+    h->len = f->mps > HID_BUFSZ ? HID_BUFSZ : (f->mps > 0 ? f->mps : 8);
+    h->depth = h->is_kbd ? 8 : 4;
+    return 1;
+}
+
+// The xHCI Interval for an interrupt endpoint: the endpoint is serviced every
+// 2^Interval microframes (125 us). Full/low speed bInterval counts 1 ms frames
+// (8 microframes); high speed encodes 2^(bInterval-1) microframes.
+static int ep_interval(int speed, int binterval) {
+    if (speed >= 3) {
+        int v = binterval - 1;
+        return v < 0 ? 0 : v > 15 ? 15 : v;
+    }
+    int frames = binterval > 0 ? binterval : 8;
+    int iv = 3;
+    while (iv < 10 && (1 << (iv + 1)) <= frames * 8) iv++;
+    return iv;
+}
+
+// Add device di's HID endpoints to the controller in one Configure Endpoint.
+static int hid_configure_eps(int di, hid_ep **hs, const hid_if **fs, int n) {
+    dev_priv *p = &g_priv[di];
+    uint8_t *ic = p->input_ctx;
+    zero(ic, 33 * ctx_size);
+    uint32_t *icc = (uint32_t *)ic;
+    icc[1] = 1u << 0;
+    int maxd = p->max_dci;
+    for (int i = 0; i < n; i++) {
+        hid_ep *h = hs[i];
+        const hid_if *f = fs[i];
+        if (!h->ring) {                                         // first use of this table entry
+            h->ring = dma_alloc(RING_TRBS * sizeof(trb_t), 64);
+            h->bufs = dma_alloc(HID_TRBS * HID_BUFSZ, 64);
+        }
+        zero(h->ring, RING_TRBS * sizeof(trb_t));
+        h->enq = 0; h->cyc = TRB_CYCLE;
+        icc[1] |= 1u << h->dci;
+        if (h->dci > maxd) maxd = h->dci;
+        uint32_t *e = ep_ctx(ic + ctx_size, h->dci);
+        e[0] = (uint32_t)ep_interval(g_devs[di].speed, f->interval) << 16;
+        e[1] = (7u << 3) | ((uint32_t)f->mps << 16) | (3u << 1);   // interrupt IN, CErr=3
+        uint64_t r = pa(h->ring) | 1;
+        e[2] = (uint32_t)r; e[3] = (uint32_t)(r >> 32);
+        // Average TRB length | Max ESIT Payload: how much bus time to reserve
+        // each interval. Left 0, a low-speed keyboard behind a hub's TT is only
+        // serviced intermittently.
+        e[4] = (uint32_t)f->mps | ((uint32_t)f->mps << 16);
+    }
+    fill_slot_ctx(di, slot_ctx(ic + ctx_size), maxd);
+    if (run_command(pa(ic), TRB_TYPE(TRB_CONFIGURE_EP) | ((uint32_t)g_devs[di].slot << 24)) < 0) {
+        uart_puts("[XHCI] configure HID endpoints failed\n");
+        return -1;
+    }
+    p->max_dci = maxd;
+    return 0;
+}
+
+// ===========================================================================
+// Leaf devices: everything that is not a hub.
+// ===========================================================================
+static int hid_count(int kbd) {
+    int n = 0;
+    for (int i = 0; i < MAX_HID; i++)
+        if (g_hid[i].used && (kbd ? g_hid[i].is_kbd : g_hid[i].is_ptr)) n++;
+    return n;
+}
+
+static void leaf_configure(int di) {
+    xhci_dev *d = &g_devs[di];
+    dev_priv *p = &g_priv[di];
+    if (ctrl(di, 0x80, 6, (2 << 8), 0, 9, g_cfg) < 0) { uart_puts("[USB] config descriptor failed\n"); return; }
+    int tlen = g_cfg[2] | (g_cfg[3] << 8);
+    if (tlen > CFG_MAX) tlen = CFG_MAX;
+    if (tlen < 9 || ctrl(di, 0x80, 6, (2 << 8), 0, (uint16_t)tlen, g_cfg) < 0) {
+        uart_puts("[USB] config descriptor failed\n"); return;
+    }
+    p->cfg_value = g_cfg[5];
+
+    // Walk the interfaces (alternate setting 0 only). Record the first
+    // interface's class - or a mass-storage interface's, with its bulk
+    // endpoints, for msc.c - and collect the HID interfaces.
+    hid_if hif[4]; int nh = 0;
+    int have_if = 0, msc = 0, cur_hid = -1, cur_msc = 0, alt0 = 0;
+    for (int o = 0; o + 2 <= tlen; ) {
+        int blen = g_cfg[o], btype = g_cfg[o + 1];
+        if (blen < 2 || o + blen > tlen) break;
+        const uint8_t *b = &g_cfg[o];
+        if (btype == 4 && blen >= 9) {                         // interface
+            alt0 = b[3] == 0;
+            cur_hid = -1; cur_msc = 0;
+            if (!alt0) { o += blen; continue; }
+            if (!have_if) { d->ifnum = b[2]; d->cls = b[5]; d->subcls = b[6]; d->proto = b[7]; have_if = 1; }
+            if (b[5] == 0x08 && !msc) {
+                d->ifnum = b[2]; d->cls = b[5]; d->subcls = b[6]; d->proto = b[7];
+                msc = cur_msc = 1;
+            }
+            if (b[5] == 0x03 && nh < 4) {
+                cur_hid = nh;
+                hif[nh].ifnum = b[2]; hif[nh].sub = b[6]; hif[nh].proto = b[7];
+                hif[nh].ep_addr = 0; hif[nh].rdlen = 0;
+                nh++;
+            }
+        } else if (btype == 0x21 && alt0 && cur_hid >= 0 && blen >= 9) {   // HID class descriptor
+            for (int k = 0; k < b[5] && 6 + 3 * k + 2 < blen; k++)
+                if (b[6 + 3 * k] == 0x22) hif[cur_hid].rdlen = b[7 + 3 * k] | (b[8 + 3 * k] << 8);
+        } else if (btype == 5 && alt0 && blen >= 7) {                     // endpoint
+            int ea = b[2], type = b[3] & 3, mps = (b[4] | (b[5] << 8)) & 0x7ff;
+            if (cur_hid >= 0 && type == 3 && (ea & 0x80) && !hif[cur_hid].ep_addr) {
+                hif[cur_hid].ep_addr = ea; hif[cur_hid].mps = mps; hif[cur_hid].interval = b[6];
+            }
+            if (cur_msc && type == 2) {
+                if (ea & 0x80) { if (!d->bulk_in) d->bulk_in = ea; }
+                else if (!d->bulk_out) d->bulk_out = ea;
+                if (!d->bulk_mps) d->bulk_mps = mps;
+            }
+        }
+        o += blen;
+    }
+
+    lbuf l = { .n = 0 };
+    lb_s(&l, "[USB] "); lb_path(&l, di); lb_s(&l, ": ");
+    lb_d(&l, (uint32_t)nh); lb_s(&l, " HID interface(s)");
+    if (msc) { lb_s(&l, ", mass storage (bulk "); lb_x(&l, (uint32_t)d->bulk_in, 2); lb_s(&l, "/");
+               lb_x(&l, (uint32_t)d->bulk_out, 2); lb_s(&l, ")"); }
+    if (!have_if) lb_s(&l, ", no interfaces");
+    lb_end(&l);
+    if (!nh && !msc) return;
+
+    if (ctrl(di, 0x00, 9 /*SET_CONFIGURATION*/, (uint16_t)p->cfg_value, 0, 0, 0) < 0) {
+        uart_puts("[USB] SET_CONFIGURATION failed\n"); return;
+    }
+
+    // Set up each HID interface; then add all their endpoints at once.
+    hid_ep *hs[4]; const hid_if *fs[4]; int n = 0;
+    for (int i = 0; i < nh; i++) {
+        if (!hif[i].ep_addr) continue;
+        int slot = -1;
+        for (int k = 0; k < MAX_HID; k++) if (!g_hid[k].used) { slot = k; break; }
+        if (slot < 0) { uart_puts("[HID] too many HID interfaces\n"); break; }
+        hid_ep *h = &g_hid[slot];
+        trb_t *ring = h->ring; uint8_t *bufs = h->bufs;           // keep this entry's DMA memory
+        if (!hid_probe(di, &hif[i], h)) { h->ring = ring; h->bufs = bufs; continue; }
+        h->ring = ring; h->bufs = bufs;
+        h->used = 1;                                               // reserved
+        hs[n] = h; fs[n] = &hif[i]; n++;
+    }
+    // A keyboard may offer its keys twice: a boot interface plus a report-
+    // protocol one (an N-key-rollover mode). Using both would type everything
+    // twice, so with a boot keyboard the other interfaces only point.
+    int boot_kbd = 0;
+    for (int i = 0; i < n; i++) if (hs[i]->mode == HM_BOOT_KBD) boot_kbd = 1;
+    for (int i = 0; boot_kbd && i < n; i++) {
+        hid_ep *h = hs[i];
+        if (h->mode != HM_REPORT || !h->is_kbd) continue;
+        h->is_kbd = 0; h->lay.kbd.present = 0;
+        lb_hid(&l, h); lb_s(&l, " keys ignored: the boot keyboard interface has them"); lb_end(&l);
+        if (!h->is_ptr) {                                   // nothing left to use it for
+            h->used = 0;
+            for (int k = i; k + 1 < n; k++) { hs[k] = hs[k + 1]; fs[k] = fs[k + 1]; }
+            n--; i--;
+        }
+    }
+    if (!n) return;
+    if (hid_configure_eps(di, hs, fs, n) < 0) { for (int i = 0; i < n; i++) hs[i]->used = 0; return; }
+    for (int i = 0; i < n; i++) {
+        hid_ep *h = hs[i];
+        lb_hid(&l, h);
+        if (h->is_kbd) lb_s(&l, " keyboard found");
+        if (h->is_kbd && h->is_ptr) lb_s(&l, ",");
+        if (h->is_ptr) lb_s(&l, " pointer found");
+        uint32_t per = 125u << ep_interval(d->speed, fs[i]->interval);   // polling period, us
+        lb_s(&l, " (ep "); lb_x(&l, (uint32_t)fs[i]->ep_addr, 2); lb_s(&l, ", ");
+        lb_d(&l, (uint32_t)fs[i]->mps); lb_s(&l, " bytes, bInterval "); lb_d(&l, (uint32_t)fs[i]->interval);
+        lb_s(&l, ": every "); lb_d(&l, per >= 1000 ? per / 1000 : per); lb_s(&l, per >= 1000 ? " ms)" : " us)");
+        lb_end(&l);
+        if (g_booted) hid_arm(h, h->depth);       // hot-plugged: start polling now
     }
 }
 
-// Address + descend into the child on downstream port `dp` of the hub whose EP0
-// is currently selected in the globals. Addressing the child moves the globals,
-// so snapshot the hub's EP0 and re-select it afterwards. Shared by the boot scan
-// and the hot-plug rescan.
-static void enum_child(int hub_slot, int hub_speed, uint32_t hub_route,
-                       int hub_tt_slot, int hub_tt_port, int root_port, int depth,
-                       int dp, int dspeed, uint8_t *buf) {
-    trb_t   *hub_ring = ep0_ring; uint32_t he = ep0_enq, hc = ep0_cycle;
-    int      hslot = slot_id;
-    uint32_t croute = hub_route | ((uint32_t)(dp & 0xf) << (4 * depth));
-    int ctt_slot = hub_tt_slot, ctt_port = hub_tt_port;
-    if (dspeed < 3) { ctt_slot = hub_slot; ctt_port = dp; }   // FS/LS -> parent is the TT
-    g_enum_hub_port = dp;
-    int cslot = address_device_on(root_port, croute, dspeed, ctt_slot, ctt_port);
-    if (cslot && get_device_descriptor(buf, dspeed) >= 0)
-        handle_device(root_port, croute, dspeed, ctt_slot, ctt_port, depth + 1, buf);
-    g_enum_hub_port = 0;
-    ep0_ring = hub_ring; ep0_enq = he; ep0_cycle = hc; slot_id = hslot;  // re-select hub
+// ===========================================================================
+// Hubs.
+// ===========================================================================
+static int hub_port_status(int di, int port, uint32_t *st, uint32_t *ch) {
+    if (ctrl(di, 0xA3, 0 /*GET_STATUS*/, 0, (uint16_t)port, 4, g_desc) < 0) return -1;
+    *st = g_desc[0] | (g_desc[1] << 8);
+    *ch = g_desc[2] | (g_desc[3] << 8);
+    return 0;
 }
 
-// Enumerate every connected downstream port of a hub (globals point at the hub).
-static void scan_hub(int hub_slot, int hub_speed, uint32_t hub_route,
-                     int hub_tt_slot, int hub_tt_port, int root_port, int depth,
-                     uint8_t *buf) {
-    if (depth >= 5) { uart_puts("[USB] hub chain too deep\n"); return; }
-    if (depth == 0) {                                 // remember the onboard hub for rescans
-        g_ihub_valid = 1; g_ihub_slot = hub_slot; g_ihub_speed = hub_speed;
-        g_ihub_route = hub_route; g_ihub_tt_slot = hub_tt_slot; g_ihub_tt_port = hub_tt_port;
-        g_ihub_root_port = root_port;
-    }
-    uint32_t skip = 0;
-    int first_time = 1;
-    for (;;) {
-        int dp = 0, dspeed = 0;
-        if (!hub_enumerate(buf, root_port, hub_slot, hub_speed, hub_route,
-                           hub_tt_slot, hub_tt_port, skip, first_time, &dp, &dspeed))
-            break;                                     // no more connected ports
-        first_time = 0;
-        skip |= (1u << dp);
-        enum_child(hub_slot, hub_speed, hub_route, hub_tt_slot, hub_tt_port,
-                   root_port, depth, dp, dspeed, buf);
-    }
-    // The hub's EP0 ring advanced through every port poll/reset above, but its
-    // saved pipe (g_priv) was snapshotted back in record_dev, before all that.
-    // Write the final position back so later control transfers to the hub - above
-    // all the hot-plug rescan - continue from here instead of a stale ring slot
-    // the controller has already passed (which would time out and look like every
-    // device vanished).
-    int hpi = find_priv(hub_slot);
-    if (hpi >= 0) { g_priv[hpi].ep0_enq = ep0_enq; g_priv[hpi].ep0_cyc = ep0_cycle; }
+// SET_FEATURE / CLEAR_FEATURE on a hub port: 0, -2 if the hub refused (STALL).
+static int hub_feature(int di, int port, int set, int feature) {
+    return ctrl(di, 0x23, set ? 3 : 1, (uint16_t)feature, (uint16_t)port, 0, 0);
 }
 
+// Wait, servicing HID transfers meanwhile: bringing up a hub port can take
+// seconds, and a touchpad's reports (~125 a second) must not pile up in the
+// event ring while a hot-plugged device is being brought up.
+static void wait_ms(uint32_t ms) {
+    uint32_t t = now_us();
+    trb_t ev;
+    do {
+        while (poll_event(&ev))
+            if (TRB_GET_TYPE(ev.control) == TRB_TRANSFER_EVENT) xfer_event(&ev);
+    } while (now_us() - t < ms * 1000u);
+}
+
+// The hub requests hub_port.c works through, for hub di.
+typedef struct { int di; lbuf who; } hub_io_ctx;
+static int hio_status(void *c, int port, uint32_t *st, uint32_t *ch) {
+    return hub_port_status(((hub_io_ctx *)c)->di, port, st, ch);
+}
+static int hio_feature(void *c, int port, int set, int f) {
+    return hub_feature(((hub_io_ctx *)c)->di, port, set, f);
+}
+static void hio_sleep(void *c, uint32_t ms) { (void)c; wait_ms(ms); }
+static uint32_t hio_now(void *c) { (void)c; return now_us(); }
+static void hio_log(void *c, const char *s) { (void)c; uart_puts(s); uart_puts("\n"); }
+
+static void hub_io(hub_io_ctx *c, hub_port_io *io, int di) {
+    c->di = di; c->who.n = 0;
+    lb_s(&c->who, "[HUB] "); lb_path(&c->who, di);
+    c->who.b[c->who.n] = 0;
+    io->ctx = c; io->status = hio_status; io->feature = hio_feature;
+    io->sleep_ms = hio_sleep; io->now_us = hio_now; io->log = hio_log;
+    io->who = c->who.b;
+}
+
+// Queue one transfer on hub di's status-change endpoint: it completes when a
+// port changes. Only one is ever queued, so st_buf is read before reuse.
+static void st_arm(int di) {
+    dev_priv *p = &g_priv[di];
+    ring_push(p->st_ring, &p->st_enq, &p->st_cyc, pa(p->st_buf), (uint32_t)p->st_len,
+              TRB_TYPE(TRB_NORMAL) | TRB_IOC);
+    ring_db(g_devs[di].slot, (uint32_t)p->st_dci);
+}
+
+// A transfer event on a hub's status-change endpoint: note which ports changed
+// (xhci_rescan looks at them) and wait for the next change. 1 if it was one.
+static int hub_status_event(int sid, int eid, const trb_t *ev) {
+    int di = dev_by_slot(sid);
+    if (di < 0 || !g_priv[di].st_dci || eid != g_priv[di].st_dci) return 0;
+    dev_priv *p = &g_priv[di];
+    int cc = COMP_CODE(ev->status);
+    if (cc == CC_SUCCESS || cc == CC_SHORT) {
+        int got = p->st_len - (int)(ev->status & 0xffffff);
+        for (int i = 0; i < got && i < 4; i++) p->st_bits |= (uint32_t)p->st_buf[i] << (8 * i);
+        st_arm(di);
+    } else if (cc != CC_STOPPED && cc != CC_STOPPED_LEN) {
+        p->st_cc = cc;                        // halted: xhci_rescan finds out why
+    }
+    return 1;
+}
+
+// The hub's status-change endpoint (interrupt IN) in alternate setting alt -
+// 1 is a multi-TT hub's multi-TT mode - else in alternate setting 0, from its
+// configuration descriptor (read into g_cfg). *has_alt: alt exists. 0 if none.
+static int hub_find_status_ep(int di, int alt, int *mps, int *ival, int *cfg, int *has_alt) {
+    *cfg = 1; *has_alt = 0;
+    if (ctrl(di, 0x80, 6, (2 << 8), 0, 9, g_cfg) < 0) return 0;
+    int tlen = g_cfg[2] | (g_cfg[3] << 8);
+    if (tlen > CFG_MAX) tlen = CFG_MAX;
+    *cfg = g_cfg[5];
+    if (tlen < 9 || ctrl(di, 0x80, 6, (2 << 8), 0, (uint16_t)tlen, g_cfg) < 0) return 0;
+    int cur = -1, ep0 = 0, mps0 = 1, ival0 = 12;
+    for (int o = 0; o + 2 <= tlen; ) {
+        int blen = g_cfg[o], btype = g_cfg[o + 1];
+        if (blen < 2 || o + blen > tlen) break;
+        const uint8_t *b = &g_cfg[o];
+        if (btype == 4 && blen >= 9) {
+            cur = b[3];
+            if (cur == alt) *has_alt = 1;
+        } else if (btype == 5 && blen >= 7 && (b[2] & 0x80) && (b[3] & 3) == 3) {
+            int m = (b[4] | (b[5] << 8)) & 0x7ff;
+            if (cur == alt) { *mps = m; *ival = b[6]; return b[2]; }
+            if (cur == 0 && !ep0) { ep0 = b[2]; mps0 = m; ival0 = b[6]; }
+        }
+        o += blen;
+    }
+    if (ep0) { *mps = mps0; *ival = ival0; }
+    return ep0;
+}
+
+// One-time hub setup: configure it, tell the controller it is a hub (so it
+// routes split transactions through its TT), start listening on its
+// status-change endpoint, power its ports.
+static int hub_configure(int di) {
+    xhci_dev *d = &g_devs[di];
+    dev_priv *p = &g_priv[di];
+    int st_mps = 1, st_ival = 12, cfg = 1, has_mtt_alt = 0;
+    // A multi-TT hub (bDeviceProtocol 2) starts in single-TT mode; its
+    // alternate setting 1 gives each port its own TT. Linux, Windows and macOS
+    // select it, so that is the mode such hubs are built and tested for.
+    int want_mtt = d->speed == 3 && p->dev_proto == 2 && g_tt_multi;
+    int st_ep = hub_find_status_ep(di, want_mtt ? 1 : 0, &st_mps, &st_ival, &cfg, &has_mtt_alt);
+    if (ctrl(di, 0x00, 9, (uint16_t)cfg, 0, 0, 0) < 0) { uart_puts("[HUB] SET_CONFIGURATION failed\n"); return -1; }
+    p->mtt = 0;
+    if (want_mtt && has_mtt_alt) {
+        if (ctrl(di, 0x01, 11 /*SET_INTERFACE*/, 1, 0, 0, 0) == 0) p->mtt = 1;
+        else uart_puts("[HUB] multi-TT mode refused - using a single TT\n");
+    }
+    // Class hub descriptor (type 0x29): bNbrPorts, wHubCharacteristics, pwr-good.
+    if (ctrl(di, 0xA0, 6, (0x29 << 8), 0, 8, g_desc) < 0) { uart_puts("[HUB] hub descriptor failed\n"); return -1; }
+    int nports = g_desc[2];
+    if (nports > 15) nports = 15;                   // one route-string nibble per tier
+    int whc = g_desc[3] | (g_desc[4] << 8);
+    int pgood = g_desc[5] * 2;                      // ms
+    d->is_hub = 1; d->nports = nports;
+    p->ttt = (whc >> 5) & 3;
+    p->tt_hs = d->speed == 3;
+    p->pgood = pgood;
+
+    // One Configure Endpoint: Hub=1, NumberOfPorts, TTT in the slot context
+    // (keeping route and TT), plus the status-change endpoint. Linux and RISC
+    // OS learn about port changes from that endpoint rather than by asking
+    // every port: some hubs do not take well to being polled. If the
+    // controller refuses the endpoint, the ports are polled after all.
+    int sdci = st_ep ? (st_ep & 0x0f) * 2 + 1 : 0;
+    if (sdci && st_mps < 1) st_mps = 1;
+    if (sdci && !p->st_ring) {
+        p->st_ring = dma_alloc(RING_TRBS * sizeof(trb_t), 64);
+        p->st_buf  = dma_alloc(64, 64);
+    }
+    for (int tries = 0; tries < 2; tries++) {
+        uint32_t *icc = (uint32_t *)p->input_ctx;
+        zero(p->input_ctx, 33 * ctx_size);
+        icc[1] = 1u << 0;
+        int maxd = p->max_dci;
+        if (sdci) {
+            zero(p->st_ring, RING_TRBS * sizeof(trb_t));
+            p->st_enq = 0; p->st_cyc = TRB_CYCLE;
+            icc[1] |= 1u << sdci;
+            if (sdci > maxd) maxd = sdci;
+            uint32_t *e = ep_ctx(p->input_ctx + ctx_size, sdci);
+            e[0] = (uint32_t)ep_interval(d->speed, st_ival) << 16;
+            e[1] = (7u << 3) | ((uint32_t)st_mps << 16) | (3u << 1);   // interrupt IN, CErr=3
+            uint64_t r = pa(p->st_ring) | 1;
+            e[2] = (uint32_t)r; e[3] = (uint32_t)(r >> 32);
+            e[4] = (uint32_t)st_mps | ((uint32_t)st_mps << 16);
+        }
+        fill_slot_ctx(di, slot_ctx(p->input_ctx + ctx_size), maxd);
+        if (run_command(pa(p->input_ctx), TRB_TYPE(TRB_CONFIGURE_EP) | ((uint32_t)d->slot << 24)) >= 0) {
+            p->max_dci = maxd;
+            break;
+        }
+        if (!sdci) { uart_puts("[HUB] marking the slot as a hub failed (continuing)\n"); break; }
+        uart_puts("[HUB] status-change endpoint refused - polling the ports instead\n");
+        sdci = 0;
+    }
+    if (sdci) {
+        p->st_dci = sdci;
+        p->st_len = st_mps > 64 ? 64 : st_mps;
+        p->st_bits = 0; p->st_cc = 0;
+        st_arm(di);
+    }
+
+    for (int port = 1; port <= nports; port++)
+        if (hub_feature(di, port, 1, HP_F_PORT_POWER) < 0) {
+            lbuf e = { .n = 0 };
+            lb_s(&e, "[HUB] "); lb_path(&e, di); lb_s(&e, " port "); lb_d(&e, (uint32_t)port);
+            lb_s(&e, ": power-on request refused"); lb_end(&e);
+        }
+    wait_ms((uint32_t)pgood + 50);
+
+    // What the hub says about itself (USB 2.0 table 11-13): what it can do to
+    // a misbehaving port depends on it (a power cycle needs power switching).
+    lbuf l = { .n = 0 };
+    lb_s(&l, "[HUB] "); lb_path(&l, di); lb_s(&l, ": "); lb_d(&l, (uint32_t)nports);
+    lb_s(&l, " ports, "); lb_s(&l, speed_name(d->speed));
+    if (d->speed == 3)
+        lb_s(&l, p->dev_proto == 2 ? (p->mtt ? ", multi-TT (in use)" : ", multi-TT (one TT in use)")
+                 : p->dev_proto == 1 ? ", single TT" : ", TT?");
+    lb_s(&l, ", power switching ");
+    lb_s(&l, (whc & 2) ? "none" : (whc & 1) ? "per port" : "ganged");
+    lb_s(&l, ", over-current ");
+    lb_s(&l, (whc & 0x10) ? "none" : (whc & 8) ? "per port" : "global");
+    lb_s(&l, ", power-good "); lb_d(&l, (uint32_t)pgood); lb_s(&l, " ms");
+    if (whc & 4) lb_s(&l, ", compound device");
+    lb_s(&l, p->st_dci ? ", status endpoint" : ", ports polled");
+    lb_end(&l);
+    return 0;
+}
+
+static int enum_device(int root_port, uint32_t route, int speed, int depth,
+                       int parent, int hub_port, int tt_slot, int tt_port);
+
+static void lb_port(lbuf *l, int di, int port) {
+    lb_s(l, "[HUB] "); lb_path(l, di); lb_s(l, " port "); lb_d(l, (uint32_t)port); lb_s(l, ": ");
+}
+
+// Bring up (hub_port.c) and enumerate the device on hub di's port, which reads
+// connected. flags: HP_*. Returns the device's table index, or -1.
+static int hub_enum_port(int di, int port, int flags) {
+    const xhci_dev *h = &g_devs[di];
+    if (h->depth >= 5) { uart_puts("[HUB] too many hub tiers - device ignored\n"); return -1; }
+    hub_io_ctx c;
+    hub_port_io io;
+    hub_io(&c, &io, di);
+    for (int t = 0; t < 2; t++) {
+        int speed = hub_port_up(&io, port, g_priv[di].pgood, flags);
+        if (!speed) return -1;                      // hub_port.c said why
+        wait_ms(HP_STARTUP_MS);
+        // A full/low-speed device talks through the transaction translator of
+        // the nearest high-speed hub above it: this hub if it is high speed,
+        // otherwise whichever one this hub itself uses.
+        int tts = 0, ttp = 0;
+        if (speed < 3) {
+            if (g_priv[di].tt_hs) { tts = h->slot; ttp = port; }
+            else                  { tts = h->tt_slot; ttp = h->tt_port; }
+        }
+        uint32_t route = h->route | ((uint32_t)(port & 0xf) << (4 * h->depth));
+        int r = enum_device(h->root_port, route, speed, h->depth + 1, di, port, tts, ttp);
+        if (r >= 0) return r;
+        // It did not take an address or answer at it. Disable the port: an
+        // enabled port with a device still at address 0 behind it would answer
+        // for the next device being addressed anywhere below this hub.
+        hub_feature(di, port, 0, HP_F_PORT_ENABLE);
+        if (r == -2) return -1;                     // no room for it: retrying will not help
+        lbuf l = { .n = 0 };
+        lb_port(&l, di, port);
+        lb_s(&l, t == 0 ? "device did not answer - resetting it again" : "device did not answer - giving up");
+        lb_end(&l);
+    }
+    return -1;
+}
+
+// A device's bring-up failed: try it again from the hot-plug rescan, backing
+// off (2, 4, 8, 16, then every 30 s) instead of resetting it every second.
+// Unplugging it starts over.
+static void port_failed(int di, int port) {
+    dev_priv *p = &g_priv[di];
+    if (p->pfail[port] < 250) p->pfail[port]++;
+    uint32_t s = p->pfail[port] >= 5 ? 30u : 2u << (p->pfail[port] - 1);
+    p->pnext[port] = now_us() + s * 1000000u;
+    lbuf l = { .n = 0 };
+    lb_port(&l, di, port);
+    lb_s(&l, "will try again in "); lb_d(&l, s); lb_s(&l, " s");
+    lb_end(&l);
+    if (p->pfail[port] <= 3) log_news();          // get the first failures into BOOTLOG.TXT
+    // Behind a hub in multi-TT mode: perhaps that mode is the trouble. Go back
+    // to a single TT and have the hub enumerated again (by xhci_rescan).
+    if (p->mtt && g_tt_multi) {
+        g_tt_multi = 0;
+        p->recover = WHY_TT_SWITCH;
+        lb_s(&l, "[HUB] "); lb_path(&l, di);
+        lb_s(&l, ": a device behind it failed in multi-TT mode - switching to a single TT");
+        lb_end(&l);
+    }
+}
+
+// One line with every port's status/change, for the log.
+static void hub_log_ports(int di) {
+    lbuf l = { .n = 0 };
+    lb_s(&l, "[HUB] "); lb_path(&l, di); lb_s(&l, " ports:");
+    for (int port = 1; port <= g_devs[di].nports; port++) {
+        uint32_t st, ch;
+        lb_s(&l, " "); lb_d(&l, (uint32_t)port); lb_s(&l, "=");
+        if (hub_port_status(di, port, &st, &ch) == 0) { lb_x(&l, st, 4); lb_s(&l, "/"); lb_x(&l, ch, 4); }
+        else lb_s(&l, "?");
+    }
+    lb_end(&l);
+}
+
+static uint32_t hub_children(int di) {
+    uint32_t m = 0;
+    for (int i = 0; i < g_dev_n; i++)
+        if (g_devs[i].valid && g_devs[i].parent == di) m |= 1u << g_devs[i].hub_port;
+    return m;
+}
+
+// Enumerate every connected port of a hub that has no device yet. The hub was
+// just powered, so poll up to `tries` x 100 ms for its first device to connect
+// (a monitor's or laptop shell's own hub can be slow to show).
+static void hub_scan(int di, int tries) {
+    int n = g_devs[di].nports;
+    uint32_t st, ch, conn = 0;
+    for (int t = 0; t < tries; t++) {
+        conn = 0;
+        for (int port = 1; port <= n; port++)
+            if (hub_port_status(di, port, &st, &ch) == 0 && (st & HP_PS_CONNECTION)) conn |= 1u << port;
+        if (conn) break;
+        wait_ms(100);
+    }
+    hub_log_ports(di);
+    conn &= ~hub_children(di);
+    if (!conn) {
+        lbuf l = { .n = 0 }; lb_s(&l, "[HUB] "); lb_path(&l, di); lb_s(&l, ": nothing connected"); lb_end(&l);
+        return;
+    }
+    for (int port = 1; port <= n; port++)
+        if ((conn & (1u << port)) && hub_enum_port(di, port, HP_POWER_CYCLE | HP_VERBOSE) < 0)
+            port_failed(di, port);
+}
+
+// ===========================================================================
+// Enumeration.
+// ===========================================================================
+// Address and describe a device, then configure it (a hub: and everything
+// behind it). Returns its table index; -1 if it did not take an address or
+// answer at it (another reset may help); -2 if there is no room for it.
+static int enum_device(int root_port, uint32_t route, int speed, int depth,
+                       int parent, int hub_port, int tt_slot, int tt_port) {
+    int di = dev_new();
+    if (di < 0) return -2;
+    xhci_dev *d = &g_devs[di];
+    d->root_port = root_port; d->route = route; d->speed = speed; d->depth = depth;
+    d->parent = parent; d->hub_port = hub_port; d->tt_slot = tt_slot; d->tt_port = tt_port;
+    d->valid = 1;                                      // reserve the entry while we work
+    if (!dev_address(di)) { d->valid = 0; return -1; }
+    // A device slow to come out of reset may not answer the first request
+    // (RISC OS retries it every 200 ms): once more before giving up on it.
+    if (get_device_descriptor(di, g_desc) < 0) {
+        wait_ms(200);
+        if (get_device_descriptor(di, g_desc) < 0) {
+            uart_puts("[USB] device descriptor failed\n");
+            run_command(0, TRB_TYPE(TRB_DISABLE_SLOT) | ((uint32_t)d->slot << 24));
+            dcbaa[d->slot] = 0;
+            d->valid = 0;
+            return -1;
+        }
+    }
+    d->vid = (uint16_t)(g_desc[8] | (g_desc[9] << 8));
+    d->pid = (uint16_t)(g_desc[10] | (g_desc[11] << 8));
+    d->dev_class = g_desc[4];
+    g_priv[di].dev_proto = g_desc[6];
+    g_priv[di].up_t = now_us();
+
+    lbuf l = { .n = 0 };
+    lb_s(&l, "[USB] "); lb_path(&l, di); lb_s(&l, " "); lb_s(&l, speed_name(speed));
+    lb_s(&l, " "); lb_x(&l, d->vid, 4); lb_s(&l, ":"); lb_x(&l, d->pid, 4);
+    lb_s(&l, " class "); lb_x(&l, g_desc[4], 2); lb_s(&l, " slot "); lb_d(&l, (uint32_t)d->slot);
+    if (d->tt_slot) { lb_s(&l, " (TT slot "); lb_d(&l, (uint32_t)d->tt_slot); lb_s(&l, " port ");
+                      lb_d(&l, (uint32_t)d->tt_port); lb_s(&l, ")"); }
+    lb_end(&l);
+
+    if (g_desc[4] == 0x09) {                           // a hub
+        d->cls = 0x09;
+        if (speed == 4) {
+            // A USB 3 hub shows up twice: its SuperSpeed half here and its USB
+            // 2.0 half behind the onboard hub, which is where keyboards and
+            // mice appear. The SuperSpeed half is left alone.
+            uart_puts("[HUB]   SuperSpeed hub half - not used (its USB 2.0 half carries HID)\n");
+            return di;
+        }
+        // Just powered: give its devices time to connect - generously at boot,
+        // briefly on hot-plug (the input loop is waiting; rescans catch the rest).
+        if (hub_configure(di) == 0) hub_scan(di, g_booted ? 15 : 60);
+        return di;
+    }
+    leaf_configure(di);
+    return di;
+}
+
+// Forget device di and everything behind it (it was unplugged).
+static int dev_remove(int di) {
+    int fl = 2;
+    for (int c = 0; c < g_dev_n; c++)
+        if (g_devs[c].valid && g_devs[c].parent == di) fl |= dev_remove(c);
+    for (int i = 0; i < MAX_HID; i++) {
+        hid_ep *h = &g_hid[i];
+        if (!h->used || h->dev != di) continue;
+        if (h->is_kbd) { fl |= XHCI_EV_KBD_GONE; hid_release_all(); }   // no release report will come
+        if (h->is_ptr) { fl |= XHCI_EV_PTR_GONE; ptr_btn = 0; }
+        h->used = 0;
+    }
+    xhci_dev *d = &g_devs[di];
+    lbuf l = { .n = 0 };
+    lb_s(&l, "[USB] hotplug: REMOVED "); lb_path(&l, di);
+    lb_s(&l, " (hub port "); lb_d(&l, (uint32_t)d->hub_port); lb_s(&l, ") ");
+    lb_x(&l, d->vid, 4); lb_s(&l, ":"); lb_x(&l, d->pid, 4);
+    lb_end(&l);
+    g_priv[di].st_dci = 0;                       // a hub: no more status events from it
+    g_priv[di].recover = 0;
+    run_command(0, TRB_TYPE(TRB_DISABLE_SLOT) | ((uint32_t)d->slot << 24));
+    dcbaa[d->slot] = 0;
+    d->valid = 0;
+    return fl;
+}
+
+// --- hot-plug and recovery ----------------------------------------------------
+// The device on hub di's port, or -1.
+static int hub_child(int di, int port) {
+    for (int c = 0; c < g_dev_n; c++)
+        if (g_devs[c].valid && g_devs[c].parent == di && g_devs[c].hub_port == port) return c;
+    return -1;
+}
+
+// Enumerate the device on hub di's port; XHCI_EV_* flags for what appeared.
+static int port_enum(int di, int port, int flags) {
+    int k = hid_count(1), p = hid_count(0), fl = 0;
+    if (hub_enum_port(di, port, flags) >= 0) { fl |= XHCI_EV_ADDED; g_priv[di].pfail[port] = 0; }
+    else port_failed(di, port);
+    if (hid_count(1) > k) fl |= XHCI_EV_KBD_NEW;
+    if (hid_count(0) > p) fl |= XHCI_EV_PTR_NEW;
+    return fl;
+}
+
+static void lb_dev(lbuf *l, int di) {
+    lb_s(l, "[USB] "); lb_path(l, di); lb_s(l, " ");
+    lb_x(l, g_devs[di].vid, 4); lb_s(l, ":"); lb_x(l, g_devs[di].pid, 4); lb_s(l, " ");
+}
+
+// Device di stopped working (why says how): take it out of the table, with
+// everything behind it, reset its port and enumerate it again - what Linux does
+// to a HID device whose transfers keep failing, or to a hub that errors. If
+// its hub does not answer either, the hub is the one recovered. A device that
+// needs this more than 5 times a minute is left to the hot-plug back-off.
+// Returns XHCI_EV_* flags.
+static int dev_recover(int di, const char *why) {
+    xhci_dev *d = &g_devs[di];
+    int parent = d->parent, port = d->hub_port, root = d->root_port;
+    lbuf l = { .n = 0 };
+    g_priv[di].recover = 0;
+    log_news();
+    if (parent < 0) {
+        // Straight on a root port (the onboard hub): reset the root port and
+        // enumerate everything on it again.
+        static uint32_t root_t; static int root_n;
+        if (now_us() - root_t > 60000000u) { root_t = now_us(); root_n = 0; }
+        lb_dev(&l, di); lb_s(&l, why);
+        if (++root_n > 5) { lb_s(&l, " - too often, leaving it"); lb_end(&l); return 0; }
+        lb_s(&l, " - resetting root port "); lb_d(&l, (uint32_t)root); lb_end(&l);
+        int fl = dev_remove(di);
+        int k = hid_count(1), p = hid_count(0);
+        if (port_reset(root, 1)) {
+            int speed = (RD32(op_base + OP_PORTSC(root)) >> 10) & 0xf;
+            if (enum_device(root, 0, speed, 0, -1, 0, 0, 0) >= 0) fl |= XHCI_EV_ADDED;
+        }
+        if (hid_count(1) > k) fl |= XHCI_EV_KBD_NEW;
+        if (hid_count(0) > p) fl |= XHCI_EV_PTR_NEW;
+        return fl;
+    }
+    uint32_t st, ch;
+    if (hub_port_status(parent, port, &st, &ch) < 0) {
+        lb_dev(&l, di); lb_s(&l, why); lb_s(&l, ", and its hub does not answer either");
+        lb_end(&l);
+        return dev_recover(parent, "stopped answering");
+    }
+    dev_priv *pp = &g_priv[parent];
+    if (now_us() - pp->restart_t[port] > 60000000u) { pp->restart_t[port] = now_us(); pp->restarts[port] = 0; }
+    uint32_t up_ms = (now_us() - g_priv[di].up_t) / 1000;
+    lb_dev(&l, di); lb_s(&l, why);
+    lb_s(&l, " after "); lb_d(&l, up_ms / 1000); lb_s(&l, "."); lb_d(&l, (up_ms % 1000) / 100); lb_s(&l, " s");
+    lb_s(&l, "; its port: "); lb_x(&l, st, 4); lb_s(&l, "/"); lb_x(&l, ch, 4);
+    int again = ++pp->restarts[port] <= 5;
+    lb_s(&l, again ? " - enumerating it again" : " - too often, backing off");
+    lb_end(&l);
+    int fl = dev_remove(di);
+    if (!(st & HP_PS_CONNECTION)) return fl;          // it was unplugged after all
+    if (!again) { port_failed(parent, port); return fl; }
+    return fl | port_enum(parent, port, HP_POWER_CYCLE | HP_VERBOSE);
+}
+
+// Look at one port of hub di after it reported a change (or because it is
+// polled, or a failed device is due for another try), the way Linux's
+// port_event does: acknowledge the change bits, forget an unplugged device,
+// enumerate a new one, and enumerate again a device that dropped off the bus
+// and came back (a connect change) or whose port the hub disabled (a port
+// error - "disabled by hub (EMI?), re-enabling" in Linux's words).
+// Returns -1 if the hub did not answer, else 0; *pfl collects XHCI_EV_* flags.
+static int port_event(int di, int port, int *pfl) {
+    dev_priv *pv = &g_priv[di];
+    uint32_t st, ch;
+    if (hub_port_status(di, port, &st, &ch) < 0) return -1;
+    int reconnected = 0, dropped = 0;
+    if (ch & HP_PC_CONNECTION) { hub_feature(di, port, 0, HP_F_C_CONNECTION); reconnected = 1; }
+    if (ch & HP_PC_ENABLE) { hub_feature(di, port, 0, HP_F_C_ENABLE); dropped = !(st & HP_PS_ENABLE); }
+    if (ch & HP_PC_SUSPEND) hub_feature(di, port, 0, 18 /*C_PORT_SUSPEND*/);
+    if (ch & HP_PC_RESET) hub_feature(di, port, 0, HP_F_C_RESET);
+    if (ch & HP_PC_OVERCURRENT) {
+        hub_feature(di, port, 0, 19 /*C_PORT_OVER_CURRENT*/);
+        lbuf l = { .n = 0 };
+        lb_port(&l, di, port); lb_s(&l, "over-current, status "); lb_x(&l, st, 4); lb_end(&l);
+        log_news();
+    }
+    int child = hub_child(di, port);
+    if (child >= 0) {
+        if (!(st & HP_PS_CONNECTION)) { *pfl |= dev_remove(child); pv->pfail[port] = 0; return 0; }
+        if (!reconnected && !dropped && (st & HP_PS_ENABLE)) return 0;     // all well
+        lbuf l = { .n = 0 };                      // the status as the hub reported it
+        lb_port(&l, di, port); lb_s(&l, "status "); lb_x(&l, st, 4); lb_s(&l, "/"); lb_x(&l, ch, 4);
+        lb_end(&l);
+        *pfl |= dev_recover(child, reconnected ? "dropped off the bus and came back"
+                                               : "was cut off by its hub (port disabled)");
+        return 0;
+    }
+    if (!(st & HP_PS_CONNECTION)) { pv->pfail[port] = 0; return 0; }   // the next device starts afresh
+    int fails = pv->pfail[port];
+    if (fails && (int32_t)(now_us() - pv->pnext[port]) < 0) return 0;   // backing off
+    lbuf l = { .n = 0 };
+    if (!fails) {
+        lb_s(&l, "[USB] hotplug: NEW device on "); lb_path(&l, di); lb_s(&l, " port "); lb_d(&l, (uint32_t)port);
+    } else {
+        lb_port(&l, di, port); lb_s(&l, "trying again (attempt "); lb_d(&l, (uint32_t)fails + 1); lb_s(&l, ")");
+    }
+    lb_end(&l);
+    // A new device gets the full treatment; a retry of one that failed is
+    // quicker (it holds up the input loop), and quiet after a few.
+    *pfl |= port_enum(di, port, !fails ? HP_POWER_CYCLE | HP_VERBOSE : HP_QUICK | (fails < 3 ? HP_VERBOSE : 0));
+    return 0;
+}
+
+// The ports of hub di that need looking at: those it reported changed (or all
+// of them, for a hub that is polled) and those with a failed device due for
+// another try. Then the hub's status endpoint is checked: if it stopped with
+// an error and the hub does not answer either, the hub is recovered.
+static int hub_rescan(int di) {
+    dev_priv *pv = &g_priv[di];
+    int n = g_devs[di].nports;
+    uint32_t mask = 0;
+    if (pv->st_dci) {
+        if (pv->st_cc) {                              // the endpoint stopped with an error
+            uint32_t st, ch;
+            int cc = pv->st_cc;
+            if (hub_port_status(di, 1, &st, &ch) < 0) {
+                if (++pv->unanswered >= 2) {
+                    lbuf l = { .n = 0 };
+                    lb_s(&l, "status endpoint: "); lb_s(&l, cc_name(cc));
+                    l.b[l.n] = 0;
+                    return dev_recover(di, l.b);
+                }
+                return 0;
+            }
+            lbuf l = { .n = 0 };
+            lb_s(&l, "[HUB] "); lb_path(&l, di); lb_s(&l, ": status endpoint stopped ("); lb_s(&l, cc_name(cc));
+            lb_s(&l, ") - restarting it"); lb_end(&l);
+            log_news();
+            pv->st_cc = 0;
+            ep_recover(g_devs[di].slot, pv->st_dci, pv->st_ring, pv->st_enq, pv->st_cyc, 1);
+            st_arm(di);
+            mask = ~0u;                               // changes may have been missed meanwhile
+        }
+        mask |= pv->st_bits;
+        pv->st_bits = 0;
+    } else if (now_us() - pv->polled_t >= 1000000u) {   // polled: every port once a second
+        pv->polled_t = now_us();
+        mask = ~1u;                                   // (not the hub itself)
+    }
+    uint32_t now = now_us();
+    for (int port = 1; port <= n; port++)
+        if (pv->pfail[port] && (int32_t)(now - pv->pnext[port]) >= 0) mask |= 1u << port;
+    int fl = 0;
+    if (mask & 1) {                                   // the hub itself (power, over-current)
+        if (ctrl(di, 0xA0, 0 /*GET_STATUS*/, 0, 0, 4, g_desc) == 0 && (g_desc[2] | g_desc[3])) {
+            lbuf l = { .n = 0 };
+            lb_s(&l, "[HUB] "); lb_path(&l, di); lb_s(&l, ": hub status ");
+            lb_x(&l, (uint32_t)(g_desc[0] | (g_desc[1] << 8)), 4); lb_s(&l, "/");
+            lb_x(&l, (uint32_t)(g_desc[2] | (g_desc[3] << 8)), 4);
+            lb_end(&l);
+            if (g_desc[2] & 1) ctrl(di, 0x20, 1, 0 /*C_HUB_LOCAL_POWER*/, 0, 0, 0);
+            if (g_desc[2] & 2) ctrl(di, 0x20, 1, 1 /*C_HUB_OVER_CURRENT*/, 0, 0, 0);
+        }
+    }
+    for (int port = 1; port <= n; port++) {
+        if (!(mask & (1u << port))) continue;
+        if (!g_devs[di].valid) break;                 // recovered (re-enumerated) meanwhile
+        if (port_event(di, port, &fl) < 0) {
+            if (++pv->unanswered >= 2) fl |= dev_recover(di, "stopped answering");
+            return fl;
+        }
+        pv->unanswered = 0;
+    }
+    return fl;
+}
+
+int xhci_rescan(void) {
+    if (!g_up) return 0;
+    int fl = 0;
+    // Devices found not working (a HID device whose transfers keep failing).
+    for (int di = 0; di < g_dev_n; di++)
+        if (g_devs[di].valid && g_priv[di].recover) fl |= dev_recover(di, g_priv[di].recover);
+    for (int di = 0; di < g_dev_n; di++)               // new hubs are appended: scanned too
+        if (g_devs[di].valid && g_devs[di].is_hub) fl |= hub_rescan(di);
+    // A keyboard or pointer that went and came back (recovered): no toasts.
+    if ((fl & XHCI_EV_KBD_GONE) && (fl & XHCI_EV_KBD_NEW)) fl &= ~(XHCI_EV_KBD_GONE | XHCI_EV_KBD_NEW);
+    if ((fl & XHCI_EV_PTR_GONE) && (fl & XHCI_EV_PTR_NEW)) fl &= ~(XHCI_EV_PTR_GONE | XHCI_EV_PTR_NEW);
+    return fl;
+}
+
+// --- the event pump ---------------------------------------------------------------
+// No doorbells are rung here: every HID ring always has several transfers
+// queued (h->depth: each one that completes is replaced), so the controller
+// never runs out of work to wait for. (An earlier
+// version re-rang every HID endpoint's doorbell after 64 ms of quiet, against a
+// lost doorbell. Neither Linux nor RISC OS does that, and behind a hub's TT an
+// extra doorbell can make the controller start a new split transaction while
+// the hub still holds a pending one - the CrowView's hub dropped off the bus
+// exactly when data started to flow after a quiet spell.)
+static void xhci_pump(void) {
+    trb_t ev;
+    while (poll_event(&ev))
+        if (TRB_GET_TYPE(ev.control) == TRB_TRANSFER_EVENT) xfer_event(&ev);
+    uint32_t now = now_us();
+    for (int i = 0; i < MAX_HID; i++) {
+        hid_ep *h = &g_hid[i];
+        if (!h->used || !h->need_reset) continue;
+        // Nothing but errors for a second: resetting the endpoint is not
+        // enough. Have the device (or its hub, if that is what died) reset
+        // and enumerated again, like Linux's usbhid does.
+        if (h->fail_t && now - h->fail_t >= 1000000) {
+            h->need_reset = 0;
+            g_priv[h->dev].recover = "stopped answering (its transfers keep failing)";   // xhci_rescan does it
+            continue;
+        }
+        if (now - h->reset_t >= 250000) hid_reset(h);   // at most 4 a second
+    }
+}
+
+// Push the lock LEDs to every keyboard when they change (SET_REPORT, output
+// report). A keyboard that refuses three times is not asked again.
+static void sync_leds(void) {
+    if (!hid_leds_dirty()) return;
+    static uint8_t *led;
+    if (!led) led = dma_alloc(4, 64);
+    led[0] = (uint8_t)hid_leds();
+    for (int i = 0; i < MAX_HID; i++) {
+        hid_ep *h = &g_hid[i];
+        if (!h->used || !h->is_kbd || h->led_fail >= 3) continue;
+        if (h->mode == HM_REPORT && h->lay.uses_ids) continue;     // its output report needs an ID
+        if (ctrl(h->dev, 0x21, 0x09, 0x0200, (uint16_t)h->iface, 1, led) < 0) h->led_fail++;
+    }
+    hid_leds_ack();
+}
+
+// ===========================================================================
+// Public API.
+// ===========================================================================
 int xhci_kbd_init(uintptr_t mmio_base) {
     cap_base = mmio_base;
     arena_off = 0;
-    g_dev_n = 0;
-    kbd_ep_st.ready = 0;
-    mou_ep_st.ready = 0;
+    g_dev_n = 0; g_up = 0; g_booted = 0;
+    zero(g_devs, sizeof g_devs); zero(g_priv, sizeof g_priv); zero(g_hid, sizeof g_hid);
     key_head = key_tail = 0;
-    mou_have = 0; mou_dx = 0; mou_dy = 0; mou_wheel = 0;
+    ptr_have = ptr_abs_have = 0; ptr_dx = ptr_dy = ptr_wheel = 0;
 
     // The arena must be non-cacheable so the controller sees our writes.
     mmu_set_noncached(pa(arena), ARENA_SIZE);
 
     int maxports = xhci_start();
     if (maxports < 0) return 0;
+    g_up = 1;
+    g_desc  = dma_alloc(64, 64);
+    g_cfg   = dma_alloc(CFG_MAX, 64);
+    g_rdesc = dma_alloc(RDESC_MAX, 64);
 
-    // Enumerate EVERY connected root port (not just the first). On the Pi 4 the
-    // USB-A ports hang off the onboard hub on one root port; handle_device
-    // descends it recursively, recording every device (keyboard, mouse, and a
-    // mass-storage stick) into g_devs. HID boot devices are set up + claimed;
-    // mass storage is left addressed for the MSC layer to configure.
-    uint8_t *buf = dma_alloc(256, 64);
-    for (int p = 1; p <= maxports; p++) {
-        uint32_t sc = RD32(op_base + OP_PORTSC(p));
-        uart_dec("[XHCI] port ", p);
-        uart_hex("[XHCI]   PORTSC: ", sc);              // speed = bits [13:10]
-        if (!(sc & PORTSC_CCS)) continue;               // nothing connected
-        if (!port_reset(p)) { uart_puts("[XHCI] port reset failed\n"); continue; }
-        int speed = (RD32(op_base + OP_PORTSC(p)) >> 10) & 0xf;
-        uart_dec("[XHCI] dev speed ", speed);
-        int rslot = address_device_on(p, 0, speed, 0, 0);
-        if (!rslot) continue;
-        if (get_device_descriptor(buf, speed) < 0) {
-            uart_puts("[XHCI] GET_DESCRIPTOR failed\n"); continue;
-        }
-        uart_hex("[XHCI] VID ", buf[8] | (buf[9] << 8));
-        uart_hex("[XHCI] PID ", buf[10] | (buf[11] << 8));
-        uart_hex("[XHCI] bDeviceClass ", buf[4]);       // 0x09 = hub, 0x00 = per-interface
-        handle_device(p, 0, speed, 0, 0, 0, buf);
+    // Enumerate every connected root port. On the Pi 4 the USB-A ports hang off
+    // the onboard hub on root port 1 (USB 2.0); SuperSpeed devices sit directly
+    // on root ports 2-5. Hubs are descended recursively.
+    for (int port = 1; port <= maxports; port++) {
+        uint32_t sc = RD32(op_base + OP_PORTSC(port));
+        if (!(sc & PORTSC_CCS)) continue;
+        uart_dec("[XHCI] device on root port ", (uint32_t)port);
+        if (!port_reset(port, 0)) { uart_puts("[XHCI] port reset failed\n"); continue; }
+        int speed = (RD32(op_base + OP_PORTSC(port)) >> 10) & 0xf;
+        enum_device(port, 0, speed, 0, -1, 0, 0, 0);
     }
 
-    // All devices are configured; NOW arm the HID interrupt endpoints. Priming
-    // earlier would let an interrupt completion land on the shared event ring
-    // mid-enumeration and be mistaken for a control-transfer completion.
-    if (kbd_ep_st.ready) hid_prime_n(&kbd_ep_st, 8);   // keep the ring non-empty (see hid_prime_n)
-    if (mou_ep_st.ready) hid_prime(&mou_ep_st);         // mouse never idles its ring; one is fine
-
-    if (mou_ep_st.ready) uart_puts("[XHCI] mouse ready\n");
-    if (kbd_ep_st.ready) uart_puts("[XHCI] keyboard ready\n");
-    return kbd_ep_st.ready;
-}
-
-int xhci_kbd_getchar(void) {
-    if (!kbd_ep_st.ready) return 0;
-    xhci_pump();
-    xhci_sync_leds();                     // a lock key may have toggled
-    int k = key_pop();
-    if (!k) k = hid_repeat(*(volatile uint32_t *)0xFE003004UL);   // held key auto-repeat
-    return k;
-}
-
-// --- mouse (real hardware) --------------------------------------------------
-int xhci_mouse_present(void) { return mou_ep_st.ready; }
-
-int xhci_mouse_poll(int *btn, int *dx, int *dy, int *wheel) {
-    if (!mou_ep_st.ready) return 0;
-    xhci_pump();
-    if (!mou_have) return 0;
-    if (btn)   *btn   = mou_btn;
-    if (dx)    *dx    = mou_dx;
-    if (dy)    *dy    = mou_dy;
-    if (wheel) *wheel = mou_wheel;
-    mou_have = 0; mou_dx = 0; mou_dy = 0; mou_wheel = 0;
+    // All devices are configured; NOW start polling the HID endpoints.
+    g_booted = 1;
+    for (int i = 0; i < MAX_HID; i++) if (g_hid[i].used) hid_arm(&g_hid[i], g_hid[i].depth);
+    uart_dec("[USB] keyboards: ", (uint32_t)hid_count(1));
+    uart_dec("[USB] pointers:  ", (uint32_t)hid_count(0));
     return 1;
 }
 
-// ===========================================================================
-// Generic control + bulk transport (Phase 2). See xhci.h.
-// ===========================================================================
-#define TRB_RESET_ENDPOINT   14
-#define TRB_SET_TR_DEQUEUE   16
+int xhci_kbd_present(void)   { return g_up && hid_count(1) > 0; }
+int xhci_mouse_present(void) { return g_up && hid_count(0) > 0; }
 
+int xhci_kbd_getchar(void) {
+    if (!g_up) return 0;
+    xhci_pump();
+    sync_leds();                          // a lock key may have toggled
+    int k = key_pop();
+    if (!k) k = hid_repeat(now_us());     // held key auto-repeat
+    return k;
+}
+
+int xhci_mouse_poll(int *btn, int *dx, int *dy, int *wheel) {
+    if (!g_up) return 0;
+    xhci_pump();
+    if (ptr_abs_have) {                   // a tablet / touch screen: where it points
+        if (btn)   *btn   = ptr_btn;
+        if (dx)    *dx    = ptr_ax;
+        if (dy)    *dy    = ptr_ay;
+        if (wheel) *wheel = ptr_wheel;
+        ptr_abs_have = 0; ptr_wheel = 0;
+        return XHCI_PTR_ABS;
+    }
+    if (!ptr_have) return 0;
+    if (btn)   *btn   = ptr_btn;
+    if (dx)    *dx    = ptr_dx;
+    if (dy)    *dy    = ptr_dy;
+    if (wheel) *wheel = ptr_wheel;
+    ptr_have = 0; ptr_dx = 0; ptr_dy = 0; ptr_wheel = 0;
+    return XHCI_PTR_REL;
+}
+
+int xhci_take_log_news(void) {
+    // Once the burst of diagnostics (first reports, errors) has been quiet for
+    // 2 s, say so once - the kernel then saves the boot log.
+    if (!g_log_news || now_us() - g_log_t < 2000000) return 0;
+    g_log_news = 0;
+    return 1;
+}
+
+// --- generic control + bulk transport (mass storage) -----------------------------
 void *xhci_dma_alloc(unsigned size, unsigned align) { return dma_alloc(size, align); }
 
 int       xhci_dev_count(void)  { return g_dev_n; }
 xhci_dev *xhci_dev_get(int i)   { if (i < 0 || i >= g_dev_n) return 0; return &g_devs[i]; }
 
-// Control transfer to an arbitrary device: swap its EP0 pipe into the globals,
-// run control_xfer, save the advanced enqueue pointer back.
+int xhci_slot_valid(int slot) { return dev_by_slot(slot) >= 0; }
+
 int xhci_control(int slot, unsigned char bmReqType, unsigned char bReq,
                  unsigned short wValue, unsigned short wIndex,
                  unsigned short wLength, void *buf) {
-    int i = find_priv(slot);
-    if (i < 0) return -1;
-    dev_priv *p = &g_priv[i];
-    trb_t *sr = ep0_ring; uint32_t se = ep0_enq, sc = ep0_cycle; int ss = slot_id;
-    ep0_ring = p->ep0_ring; ep0_enq = p->ep0_enq; ep0_cycle = p->ep0_cyc; slot_id = slot;
-    int r = control_xfer(bmReqType, bReq, wValue, wIndex, wLength, buf);
-    p->ep0_enq = ep0_enq; p->ep0_cyc = ep0_cycle;              // carry the ring forward
-    ep0_ring = sr; ep0_enq = se; ep0_cycle = sc; slot_id = ss;
-    return r;
+    int di = dev_by_slot(slot);
+    if (di < 0) return -1;
+    return ctrl(di, bmReqType, bReq, wValue, wIndex, wLength, buf) < 0 ? -1 : 0;
 }
 
+static int ep_addr_dci(int ep_addr) { return (ep_addr & 0x0f) * 2 + ((ep_addr & 0x80) ? 1 : 0); }
+
 int xhci_bulk_config(int slot, int ep_in, int ep_out, int mps) {
-    int i = find_priv(slot);
+    int i = dev_by_slot(slot);
     if (i < 0) return -1;
-    xhci_dev *d = &g_devs[i];
     dev_priv *p = &g_priv[i];
     int in_dci  = ep_addr_dci(ep_in);
     int out_dci = ep_addr_dci(ep_out);
-    int max_dci = in_dci > out_dci ? in_dci : out_dci;
+    int max_dci = p->max_dci;
+    if (in_dci > max_dci)  max_dci = in_dci;
+    if (out_dci > max_dci) max_dci = out_dci;
 
-    p->in_ring  = dma_alloc(RING_TRBS * sizeof(trb_t), 64);
-    p->out_ring = dma_alloc(RING_TRBS * sizeof(trb_t), 64);
+    if (!p->in_ring)  p->in_ring  = dma_alloc(RING_TRBS * sizeof(trb_t), 64);
+    if (!p->out_ring) p->out_ring = dma_alloc(RING_TRBS * sizeof(trb_t), 64);
+    zero(p->in_ring, RING_TRBS * sizeof(trb_t));
+    zero(p->out_ring, RING_TRBS * sizeof(trb_t));
     p->in_enq = 0;  p->in_cyc = TRB_CYCLE;  p->in_dci = in_dci;
     p->out_enq = 0; p->out_cyc = TRB_CYCLE; p->out_dci = out_dci;
 
     uint8_t *ic = p->input_ctx;
-    for (int k = 0; k < 33 * ctx_size; k++) ic[k] = 0;
+    zero(ic, 33 * ctx_size);
     uint32_t *icc = (uint32_t *)ic;
     icc[1] = (1u << 0) | (1u << in_dci) | (1u << out_dci);     // slot + both endpoints
-    uint32_t *slotc = slot_ctx(ic + ctx_size);
-    slotc[0] = ((uint32_t)max_dci << 27) | ((uint32_t)d->speed << 20) | (d->route & 0xfffff);
-    slotc[1] = ((uint32_t)d->root_port << 16);
-    if (d->tt_slot) slotc[2] = (d->tt_slot & 0xff) | ((d->tt_port & 0xff) << 8);
+    fill_slot_ctx(i, slot_ctx(ic + ctx_size), max_dci);
     // Bulk IN endpoint: EP Type 6. Bulk OUT: EP Type 2. Interval irrelevant (0).
     uint32_t *epi = ep_ctx(ic + ctx_size, in_dci);
     epi[1] = (6u << 3) | ((uint32_t)mps << 16) | (3u << 1);    // EP type + MPS + CErr=3
     { uint64_t r = pa(p->in_ring) | 1; epi[2] = (uint32_t)r; epi[3] = (uint32_t)(r >> 32); }
-    epi[4] = mps;                                             // average TRB length
+    epi[4] = (uint32_t)mps;                                   // average TRB length
     uint32_t *epo = ep_ctx(ic + ctx_size, out_dci);
     epo[1] = (2u << 3) | ((uint32_t)mps << 16) | (3u << 1);
     { uint64_t r = pa(p->out_ring) | 1; epo[2] = (uint32_t)r; epo[3] = (uint32_t)(r >> 32); }
-    epo[4] = mps;
+    epo[4] = (uint32_t)mps;
 
-    if (run_command(pa(ic), TRB_TYPE(TRB_CONFIGURE_EP) | (slot << 24)) < 0) {
+    if (run_command(pa(ic), TRB_TYPE(TRB_CONFIGURE_EP) | ((uint32_t)slot << 24)) < 0) {
         uart_puts("[XHCI] bulk configure EP failed\n"); return -1;
     }
+    p->max_dci = max_dci;
     return 0;
 }
 
@@ -1254,16 +1954,15 @@ static int bulk_wait(int slot, int dci, int *residue, int timeout_ms) {
     trb_t ev;
     int slices = timeout_ms / 50 + 1;
     for (int t = 0; t < slices; t++) {
-        if (!next_event(&ev, 50)) { ring_db(slot, dci); continue; }
+        if (!next_event(&ev, 50)) { ring_db(slot, (uint32_t)dci); continue; }
         if (TRB_GET_TYPE(ev.control) != TRB_TRANSFER_EVENT) continue;
         int sid = (ev.control >> 24) & 0xff;
         int eid = (ev.control >> 16) & 0x1f;
-        int cc  = COMP_CODE(ev.status);
         if (sid == slot && eid == dci) {
             if (residue) *residue = ev.status & 0xffffff;
-            return cc;
+            return COMP_CODE(ev.status);
         }
-        handle_hid_event(sid, eid, cc);                      // not ours: keep HID alive
+        xfer_event(&ev);                                     // not ours: keep HID alive
     }
     return -1;
 }
@@ -1272,7 +1971,7 @@ static int bulk_wait(int slot, int dci, int *residue, int timeout_ms) {
 // codes: 1 Success, 13 Short Packet (success, shorter), 6 Stall. -> bytes, or
 // <0: -1 timeout/error, -2 stall.
 static int bulk_xfer(int slot, void *buf, int len, int in, int timeout_ms) {
-    int i = find_priv(slot);
+    int i = dev_by_slot(slot);
     if (i < 0) return -1;
     dev_priv *p = &g_priv[i];
     trb_t *ring; uint32_t *enq; uint32_t *cyc; int dci;
@@ -1282,13 +1981,13 @@ static int bulk_xfer(int slot, void *buf, int len, int in, int timeout_ms) {
 
     ring_push(ring, enq, cyc, pa(buf), (uint32_t)len, TRB_TYPE(TRB_NORMAL) | TRB_IOC);
     dsb();
-    ring_db(slot, dci);
+    ring_db(slot, (uint32_t)dci);
 
     int resid = 0;
     int cc = bulk_wait(slot, dci, &resid, timeout_ms);
     if (cc < 0) return -1;                                    // timeout
-    if (cc == 6) return -2;                                   // stall
-    if (cc != 1 && cc != 13) { uart_hex("[XHCI] bulk cc ", cc); return -1; }
+    if (cc == CC_STALL) return -2;                            // stall
+    if (cc != CC_SUCCESS && cc != CC_SHORT) { uart_hex("[XHCI] bulk cc ", (uint32_t)cc); return -1; }
     return len - resid;                                       // short packet -> fewer bytes
 }
 
@@ -1296,105 +1995,38 @@ int xhci_bulk_in (int slot, void *buf, int len, int timeout_ms)       { return b
 int xhci_bulk_out(int slot, const void *buf, int len, int timeout_ms) { return bulk_xfer(slot, (void *)buf, len, 0, timeout_ms); }
 
 int xhci_ep_reset(int slot, int ep_addr) {
-    int i = find_priv(slot);
+    int i = dev_by_slot(slot);
     if (i < 0) return -1;
     dev_priv *p = &g_priv[i];
     int dci = ep_addr_dci(ep_addr);
-    trb_t *ring; uint32_t enq, cyc;
-    if      (dci == p->in_dci)  { ring = p->in_ring;  enq = p->in_enq;  cyc = p->in_cyc;  }
-    else if (dci == p->out_dci) { ring = p->out_ring; enq = p->out_enq; cyc = p->out_cyc; }
+    if      (dci == p->in_dci)  ep_recover(slot, dci, p->in_ring,  p->in_enq,  p->in_cyc,  1);
+    else if (dci == p->out_dci) ep_recover(slot, dci, p->out_ring, p->out_enq, p->out_cyc, 1);
     else return -1;
-    // Reset Endpoint (Halted -> Stopped), reset the ring dequeue to where we are,
-    // then clear the device-side HALT feature.
-    run_command(0, TRB_TYPE(TRB_RESET_ENDPOINT) | (dci << 16) | (slot << 24));
-    uint64_t dq = pa(&ring[enq]) | ((cyc & TRB_CYCLE) ? 1 : 0);
-    run_command(dq, TRB_TYPE(TRB_SET_TR_DEQUEUE) | (dci << 16) | (slot << 24));
-    xhci_control(slot, 0x02, 1 /*CLEAR_FEATURE*/, 0 /*ENDPOINT_HALT*/, (uint16_t)ep_addr, 0, 0);
+    ctrl(i, 0x02, 1 /*CLEAR_FEATURE*/, 0 /*ENDPOINT_HALT*/, (uint16_t)ep_addr, 0, 0);
     return 0;
 }
 
-// --- hot-plug rescan --------------------------------------------------------
-#define TRB_DISABLE_SLOT 10
-
-static void xhci_disable_slot(int slot) {
-    run_command(0, TRB_TYPE(TRB_DISABLE_SLOT) | (slot << 24));
-}
-
-int xhci_slot_valid(int slot) {
-    for (int i = 0; i < g_dev_n; i++)
-        if (g_devs[i].valid && g_devs[i].slot == slot) return 1;
-    return 0;
-}
-
-// Re-poll the onboard hub's downstream ports (via the hub's EP0), enumerate any
-// newly-connected device and free any that vanished. Reuses the boot enumeration
-// path (hub_enumerate + enum_child). Bitmask: 1 added, 2 removed. See xhci.h.
-int xhci_rescan(void) {
-    if (!g_ihub_valid) return 0;
-    int hidx = find_priv(g_ihub_slot);
-    if (hidx < 0) return 0;
-    static uint8_t *rbuf;
-    if (!rbuf) rbuf = dma_alloc(256, 64);
-    uint8_t *buf = rbuf;
-    int changed = 0;
-
-    if (xhci_control(g_ihub_slot, 0xA0, 6, (0x29 << 8), 0, 8, buf) < 0) return 0;  // hub descriptor
-    int nports = buf[2];
-    if (nports > 15) nports = 15;
-
-    uint32_t connected = 0;
-    for (int p = 1; p <= nports; p++)
-        if (xhci_control(g_ihub_slot, 0xA3, 0, 0, p, 4, buf) >= 0 && (buf[0] & 1))
-            connected |= (1u << p);                                              // PORT_CONNECTION
-
-    // Removals: a known hub child whose port no longer reports a connection.
-    for (int i = 0; i < g_dev_n; i++) {
-        xhci_dev *d = &g_devs[i];
-        if (!d->valid || !d->hub_port || d->slot == g_ihub_slot) continue;
-        if (!(connected & (1u << d->hub_port))) {
-            uart_dec("[USB] hotplug: REMOVED, hub port ", (uint32_t)d->hub_port);
-            xhci_disable_slot(d->slot);
-            d->valid = 0;
-            changed |= 2;
-        }
-    }
-
-    // Additions: a connected port with no known child -> enumerate it.
-    uint32_t known = 0;
-    for (int i = 0; i < g_dev_n; i++)
-        if (g_devs[i].valid && g_devs[i].hub_port) known |= (1u << g_devs[i].hub_port);
-    for (int p = 1; p <= nports; p++) {
-        if (!(connected & (1u << p)) || (known & (1u << p))) continue;
-        uart_dec("[USB] hotplug: NEW device, hub port ", (uint32_t)p);
-        dev_priv *hp = &g_priv[hidx];                       // select the hub's EP0
-        trb_t *sr = ep0_ring; uint32_t se = ep0_enq, sc = ep0_cycle; int ss = slot_id;
-        uint8_t *si = input_ctx, *sd = dev_ctx;
-        ep0_ring = hp->ep0_ring; ep0_enq = hp->ep0_enq; ep0_cycle = hp->ep0_cyc;
-        slot_id = g_ihub_slot; input_ctx = hp->input_ctx; dev_ctx = hp->dev_ctx;
-
-        int dp = 0, dspeed = 0;
-        if (hub_enumerate(buf, g_ihub_root_port, g_ihub_slot, g_ihub_speed, g_ihub_route,
-                          g_ihub_tt_slot, g_ihub_tt_port, ~(1u << p), 0, &dp, &dspeed) && dp == p) {
-            enum_child(g_ihub_slot, g_ihub_speed, g_ihub_route, g_ihub_tt_slot, g_ihub_tt_port,
-                       g_ihub_root_port, 0, dp, dspeed, buf);
-            changed |= 1;
-        }
-        hp->ep0_enq = ep0_enq; hp->ep0_cyc = ep0_cycle;     // carry the hub ring forward
-        ep0_ring = sr; ep0_enq = se; ep0_cycle = sc; slot_id = ss;
-        input_ctx = si; dev_ctx = sd;
-        known |= (1u << p);
-    }
-    return changed;
-}
-
+// --- the device tree, for the boot log -----------------------------------------------
 void xhci_selftest(void) {
-    uart_dec("[USB] selftest: devices ", g_dev_n);
+    uart_puts("[USB] device tree:\n");
     for (int i = 0; i < g_dev_n; i++) {
         xhci_dev *d = &g_devs[i];
         if (!d->valid) continue;
-        uart_dec("[USB] dev slot=", d->slot);
-        uart_hex("[USB]   class ", ((uint32_t)d->cls << 16) | ((uint32_t)d->subcls << 8) | d->proto);
-        if (d->cls == 0x08 && d->subcls == 0x06 && d->proto == 0x50)
-            uart_puts("[USB]   -> BOT/SCSI mass storage (ready for MSC)\n");
+        lbuf l = { .n = 0 };
+        lb_s(&l, "[USB]   ");
+        for (int k = 0; k < d->depth; k++) lb_s(&l, "  ");
+        lb_path(&l, i); lb_s(&l, " "); lb_s(&l, speed_name(d->speed)); lb_s(&l, " ");
+        lb_x(&l, d->vid, 4); lb_s(&l, ":"); lb_x(&l, d->pid, 4);
+        if (d->is_hub) { lb_s(&l, " hub, "); lb_d(&l, (uint32_t)d->nports); lb_s(&l, " ports"); }
+        else { lb_s(&l, " class "); lb_x(&l, d->cls, 2); lb_x(&l, d->subcls, 2); lb_x(&l, d->proto, 2); }
+        for (int h = 0; h < MAX_HID; h++) {
+            if (!g_hid[h].used || g_hid[h].dev != i) continue;
+            lb_s(&l, g_hid[h].is_kbd ? " [keyboard" : " [");
+            if (g_hid[h].is_kbd && g_hid[h].is_ptr) lb_s(&l, "+");
+            if (g_hid[h].is_ptr) lb_s(&l, "pointer");
+            lb_s(&l, "]");
+        }
+        if (d->cls == 0x08 && d->subcls == 0x06 && d->proto == 0x50) lb_s(&l, " [mass storage]");
+        lb_end(&l);
     }
 }

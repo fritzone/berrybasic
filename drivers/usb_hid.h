@@ -80,6 +80,10 @@ int hid_report_key(const uint8_t report[8], uint8_t prev[8], uint32_t now_us);
 // held with no release event keeps producing characters. now_us = the same clock.
 int hid_repeat(uint32_t now_us);
 
+// A keyboard went away (unplugged) - possibly with keys held, whose release
+// will never be reported: forget the held keys and modifiers, stop auto-repeat.
+void hid_release_all(void);
+
 // The set of keys currently held down (BerryBasiC key codes), refreshed on each
 // report - so a game can distinguish a held movement key from a released one.
 #define HID_KEYS_MAX 6

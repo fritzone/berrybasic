@@ -108,26 +108,92 @@ MTOOLS_SKIP_CHECK=1 mcopy -i berrybasic-sd.img@@1048576 ::BOOTLOG.TXT .
 - **Serial console** – `enable_uart=1` gives a 115200 8N1 console on GPIO14/15
   (pins 8/10). Useful for headless bring-up.
 
-## USB keyboard
+## USB keyboard, mouse and touchpad
 
-Two keyboard paths are tried at boot:
+Two USB paths are tried at boot:
 
 1. **USB-C port** via the **DWC2 OTG controller** (this is also what QEMU
-   emulates). Tried first.
-2. **USB-A ports** via the **VL805 xHCI controller on PCIe** — `drivers/pcie.c`
-   brings up the BCM2711 PCIe root complex and `drivers/xhci.c` is a minimal xHCI
-   driver that enumerates one HID boot keyboard. Tried if no USB-C keyboard is
-   found.
+   emulates). Tried first. It handles a keyboard and a mouse plugged straight
+   in, or behind one *full-speed* hub. It has no split transactions, so a
+   keyboard or mouse behind a *high-speed* (USB 2.0) hub does **not** work
+   here; the boot log says so (`[HUB] ... not supported on the USB-C port`).
+2. **USB-A ports** via the **VL805 xHCI controller on PCIe**: `drivers/pcie.c`
+   brings up the BCM2711 PCIe root complex, and `drivers/xhci.c` enumerates
+   every device through hubs at any depth. The USB-A ports themselves sit behind
+   an onboard hub, and a laptop shell such as the CrowView Note adds its own hub
+   with the keyboard and touchpad behind it. Tried if no USB-C keyboard is found.
+
+On the USB-A path:
+
+- **Keyboards**: any number, boot protocol or (via the report descriptor)
+  report protocol, including N-key-rollover keyboards.
+- **Pointers**: boot mice, and anything whose report descriptor describes a
+  pointer. That covers touchpads (in their default mouse mode, or as a
+  digitizer), tablets and touch screens (absolute position).
+  `drivers/hid_parse.c` reads the report descriptor.
+- **Hot-plug** at any depth: devices plugged in or out after boot are noticed
+  within a second (a corner toast says so). Unplugging a hub removes everything
+  behind it.
+- **Hub ports** are brought up the way RISC OS, NetBSD and Linux do it
+  (`drivers/hub_port.c`). The connection is debounced and given 300 ms in all to
+  power up, and after a reset the driver waits for the hub to report it over
+  (`C_PORT_RESET`) before reading the port. Failed resets are retried and the
+  port is power-cycled as a last resort. A device that still won't come up is
+  retried in the background at 2, 4, 8, 16 and then every 30 s, until it is
+  unplugged. Each device takes about half a second to bring up.
+- **Port changes** come from each hub's status-change endpoint, as on Linux and
+  RISC OS, and are acted on within about 0.1 s. Ports are not polled, except
+  on a hub without that endpoint (once a second).
+- **Multi-TT hubs** (one transaction translator per port, such as the CrowView
+  Note's Terminus FE2.1) are switched to multi-TT mode, as Linux, Windows and
+  macOS do. If a device behind such a hub won't come up in that mode, a single
+  TT is used from then on (the hub's log line says which mode is in use). In
+  testing, the CrowView's hub was much less stable with a single TT.
+- **Keyboard and pointer endpoints** keep several transfers queued at all
+  times, and their doorbells are rung only when a transfer is queued. An older
+  version also re-rang them after every 64 ms of quiet; behind a hub's TT that
+  can start a split transaction while the hub still holds a pending one, and
+  the CrowView's hub dropped off the bus when data arrived after a quiet spell.
+- **Recovery**: a device that drops off the bus and comes back, or whose port
+  its hub disables, is enumerated again. So is a device whose transfers fail
+  for a whole second: its port is reset first. If its hub has stopped
+  answering too, the hub is recovered from its own parent port (the onboard
+  hub from its root port). Recovery is limited to 5 times a minute per port,
+  with the log line saying why it happened, how long the device had been up
+  and what its port's status was.
+- **Power**: the firmware's under-voltage flags are checked once a second and
+  logged when they change (`[BOARD] power flags`, bit 0 = under-voltage now,
+  bit 16 = since the last check). A hub browning out drops off the bus, so
+  match these lines against any drops.
 
 So a keyboard in any USB-A port should work. If it doesn't, the **UART serial
 console** always works as a fallback terminal.
 
-> **Note on the USB-A path:** the PCIe + xHCI bring-up can only run on real
-> hardware (QEMU's `raspi4b` has no PCIe), so it is **validated by the boot log,
-> not in CI**. Every step prints a `[PCIE]` / `[XHCI]` line (link-up, slot id,
-> device VID/PID, endpoint, "keyboard ready"); the last line printed tells you
-> where it stopped. The PCIe outbound window is mapped at CPU `0x6_00000000`,
-> which is why the MMU now uses a 39-bit VA (`mmu.c`, `T0SZ=25`).
+> **Reading the boot log:** the PCIe + xHCI bring-up can only run on real
+> hardware (QEMU's `raspi4b` has no PCIe). Every device gets one line with its
+> port path, speed, VID:PID and class, e.g. `[USB] 1.3.2 LS 258a:002a class 00`
+> (root port 1, onboard-hub port 3, then port 2 of the next hub). Before it, a
+> `[HUB] ... port N:` line traces the port's reset as `status/change@ms`
+> samples (USB 2.0 hub port status bits, e.g. `0503` = connected, enabled,
+> powered, high speed; change `0010` = reset over); a port that fails gets one
+> such line per reset. Then
+> `[HID] ...` lines say what each HID interface was taken for. A report-protocol
+> device's report descriptor is logged in hex, and so are a pointer's first
+> reports. A `[USB] device tree:` summary follows. The PCIe outbound window is
+> mapped at CPU `0x6_00000000`, which is why the MMU uses a 39-bit VA (`mmu.c`,
+> `T0SZ=25`).
+
+**Testing without a Pi.** `drivers/test/xhci/run.sh` runs the real
+`drivers/xhci.c` on QEMU's `virt` machine, whose generic xHCI controller stands
+in for the VL805. It covers nested hubs, keyboard, mouse and tablet, hot-plug
+(through the hubs' status-change endpoints), a device that drops off the bus and
+comes straight back, and STALL recovery (32 checks, about 3 minutes). QEMU's
+hubs are full speed, so multi-TT mode cannot be tested there. They also reset instantly, so
+`drivers/test/hub/run.sh` tests the hub port bring-up on the host against
+simulated hubs: slow ones, devices that drop off during the reset, refused
+requests, dead ports. One case reproduces the Pi 4 onboard hub failing to
+bring up the CrowView Note's hub under the old reset loop.
+`drivers/test/hid/run.sh` unit-tests the report descriptor parser on the host.
 
 ## Ethernet and networking
 
@@ -185,6 +251,9 @@ It contains everything that would have gone to the serial console — the `[BOOT
 - after the keyboard probe (so you always get boot + SD + USB even if USB-A
   detection just quietly fails), and
 - again after the USB-A bring-up (the full log), and
+- on USB plug events, network changes and USB diagnostics, and
+- once the log has been quiet for 5 seconds (so waiting 5 s before pulling the
+  power keeps everything, typed text included), and
 - from the exception handler if the kernel crashes (the fault details land in the
   file too).
 

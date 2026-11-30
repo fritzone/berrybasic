@@ -35,11 +35,14 @@ static void delay(uint32_t n) {
 #define LOG_CAP 65536
 static char log_buf[LOG_CAP];
 static int  log_len = 0;
+static unsigned log_total = 0;   // bytes ever logged (see uart_log_total)
 
 void uart_log_get(const char **buf, int *len) {
     *buf = log_buf;
     *len = log_len;
 }
+
+unsigned uart_log_total(void) { return log_total; }
 
 void uart_init(void) {
     // Disable UART
@@ -85,6 +88,7 @@ static void uart_raw(char c) {
         log_len = keep;
     }
     log_buf[log_len++] = c;                           // tee into the rolling RAM log
+    log_total++;
     while (UART0_FR & (1 << 5));   // wait while TX FIFO full
     UART0_DR = (uint32_t)c;
 }

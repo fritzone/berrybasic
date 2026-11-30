@@ -1209,6 +1209,48 @@ TEST_CASE("a lock key pressed with another key doesn't eat it") {
     hid_leds_ack();
 }
 
+TEST_CASE("NumLock starts off; the keypad types digits either way") {
+    // Off at start, as on Linux and Windows: a laptop keyboard with a keypad
+    // laid over its letters (J = 1 ...) switches it on when NumLock is on.
+    REQUIRE(hid_set_layout("US") == 1);
+    Kbd k;
+    REQUIRE((hid_modifiers() & KMOD_NUM) == 0);
+    REQUIRE((hid_leds() & 1) == 0);               // the keyboard is told so
+    REQUIRE(k.press(0x59) == '1');                // keypad 1
+    REQUIRE(k.press(0x0D) == 'j');                // J is J
+    REQUIRE(k.press(0x53) == 0);                  // NumLock types nothing ...
+    REQUIRE((hid_modifiers() & KMOD_NUM) != 0);   // ... and toggles the lock
+    REQUIRE((hid_leds() & 1) == 1);
+    REQUIRE(k.press(0x59) == '1');                // the keypad still types digits
+    REQUIRE(k.press(0x53) == 0);                  // off again
+    REQUIRE((hid_modifiers() & KMOD_NUM) == 0);
+    hid_leds_ack();
+}
+
+TEST_CASE("Fn+F12 sending NumLock and F12 together is NumLock only") {
+    REQUIRE(hid_set_layout("US") == 1);
+    uint8_t prev[8] = {0};
+    uint8_t up[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t fn_f12[8] = {0, 0, 0x45, 0x53, 0, 0, 0, 0};
+    int num0 = hid_modifiers() & KMOD_NUM;
+    REQUIRE(hid_report_key(fn_f12, prev, 0) == 0);        // no F12 ...
+    REQUIRE((hid_modifiers() & KMOD_NUM) != num0);        // ... just NumLock
+    hid_report_key(up, prev, 0);
+    REQUIRE(hid_report_key(fn_f12, prev, 0) == 0);        // and back
+    hid_report_key(up, prev, 0);
+    REQUIRE((hid_modifiers() & KMOD_NUM) == num0);
+    uint8_t f12[8] = {0, 0, 0x45, 0, 0, 0, 0, 0};
+    REQUIRE(hid_report_key(f12, prev, 0) == KEY_F12);     // F12 alone is F12
+    hid_report_key(up, prev, 0);
+    uint8_t caps_b[8] = {0, 0, 0x39, 0x05, 0, 0, 0, 0};   // other lock keys still
+    REQUIRE(hid_report_key(caps_b, prev, 0) == 'B');      // let keys through
+    hid_report_key(up, prev, 0);
+    uint8_t caps[8] = {0, 0, 0x39, 0, 0, 0, 0, 0};
+    hid_report_key(caps, prev, 0);                        // CapsLock off again
+    hid_report_key(up, prev, 0);
+    hid_leds_ack();
+}
+
 TEST_CASE("US layout: number-row shifts and symbols") {
     REQUIRE(hid_set_layout("US") == 1);
     REQUIRE(K(0x1F) == '2');

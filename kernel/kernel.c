@@ -49,7 +49,8 @@ static uint32_t g_fb_size = 0;   // framebuffer size in bytes
 static int      g_mmu_on  = 0;   // page tables live: a new framebuffer must be re-marked
 
 static int g_kbd_ok  = 0;   // DWC2 (USB-C) keyboard present
-static int g_xhci_ok = 0;   // xHCI/VL805 (USB-A) keyboard present
+static int g_xhci_ok = 0;   // xHCI/VL805 (USB-A) controller running: keyboards
+                            // and pointers there come and go (hot-plug)
 static int g_sd_ready = 0;  // SD filesystem mounted (boot log can be written)
 
 // Real Pi hardware vs QEMU (nonzero board serial). Read once at boot. The PWM
@@ -61,6 +62,7 @@ int g_real_hw = 0;
 // boot (to diagnose USB enumeration) and from the exception handler (to surface
 // a crash) on a board with no serial cable. Best-effort: needs the filesystem
 // mounted, and guards against re-entry (e.g. an exception while already writing).
+static unsigned g_log_saved;               // uart_log_total() at the last write
 static void flush_boot_log(void) {
     static int busy = 0;
     if (!g_sd_ready || busy) return;
@@ -68,7 +70,8 @@ static void flush_boot_log(void) {
     const char *buf; int len;
     uart_log_get(&buf, &len);
     stg_write("/BOOTLOG.TXT", buf, len);   // ABSOLUTE: always the SD root, never the
-    busy = 0;                              // current volume (e.g. a USB stick under /USB)
+    g_log_saved = uart_log_total();        // current volume (e.g. a USB stick under /USB)
+    busy = 0;
 }
 
 // Emit a boot-progress line to *both* the UART/RAM log and, once it exists, the
@@ -80,9 +83,8 @@ static void boot_msg(const char *s) {
     if (term_ready()) term_puts(s);
 }
 
-// Which USB backend enumerated a mouse (DWC2 USB-C / xHCI USB-A).
+// A mouse on the DWC2 (USB-C) port; USB-A pointers are asked for live.
 static int g_mouse_dwc2 = 0;
-static int g_mouse_xhci = 0;
 
 // Raw key poll: any USB keyboard (DWC2 USB-C or xHCI USB-A), else one UART byte,
 // 0 if nothing is pending. USB keys arrive already decoded (KEY_* codes).
@@ -167,15 +169,22 @@ int plat_pollkey(void) {
     return c;
 }
 
-int plat_kbd_present(void)   { return g_kbd_ok || g_xhci_ok; }
-int plat_mouse_present(void) { return g_mouse_dwc2 || g_mouse_xhci; }
+int plat_kbd_present(void)   { return g_kbd_ok || (g_xhci_ok && xhci_kbd_present()); }
+int plat_mouse_present(void) { return g_mouse_dwc2 || (g_xhci_ok && xhci_mouse_present()); }
 
-// Poll whichever USB backend enumerated a mouse: relative motion + buttons.
+// Poll whichever USB backend has a pointer: relative motion (mice, touchpads)
+// or, from a tablet / touch screen, an absolute position on the screen.
 int plat_mouse_poll(int *btn, int *dx, int *dy) {
-    int wheel = 0, got = 0;
-    if (g_mouse_dwc2) got = usb_mouse_poll(btn, dx, dy, &wheel);
-    if (!got && g_mouse_xhci) got = xhci_mouse_poll(btn, dx, dy, &wheel);
-    return got ? PLAT_MOUSE_REL : 0;
+    int wheel = 0;
+    if (g_mouse_dwc2 && usb_mouse_poll(btn, dx, dy, &wheel)) return PLAT_MOUSE_REL;
+    if (!g_xhci_ok) return 0;
+    int kind = xhci_mouse_poll(btn, dx, dy, &wheel);
+    if (kind == XHCI_PTR_ABS) {                    // 0..65535 -> framebuffer pixels
+        *dx = (int)((long)*dx * sgfx_width()  / 65536);
+        *dy = (int)((long)*dy * sgfx_height() / 65536);
+        return PLAT_MOUSE_ABS;
+    }
+    return kind == XHCI_PTR_REL ? PLAT_MOUSE_REL : 0;
 }
 
 void plat_serial_putc(char c)        { uart_putc(c); }
@@ -220,20 +229,59 @@ static void mount_new_usb(int notify) {
     }
 }
 
-// USB hot-plug: periodically re-poll the onboard hub. On removal, unmount the
-// stick's /USBn volume and free its blockdev; on insertion, bring the stick up and
-// mount it. Cheap when nothing changed (a few hub control transfers ~ms), heavier
-// (~a few hundred ms) only on an actual plug event - never the seconds-long SD
-// write that made typing stutter, so it is safe to run from the input loop.
+// USB hot-plug: let the xHCI driver act on hub port changes. On removal, unmount
+// the stick's /USBn volume and free its blockdev; on insertion, bring the stick up
+// and mount it. Free when nothing changed, heavier (~half a second per device)
+// only on an actual plug event - so it is safe to run from the input loop.
+// The firmware's power flags (mailbox tag 0x00030046): bit 0 under-voltage now,
+// 1 ARM clock capped, 2 throttled, 3 soft temperature limit; bits 16-19 the same
+// "has happened". clear: reset those, so the next call shows only new events.
+static int32_t board_throttled(int clear) {
+    mbox[0] = 7 * 4; mbox[1] = 0;
+    mbox[2] = 0x00030046; mbox[3] = 4; mbox[4] = 0;
+    mbox[5] = clear ? 0xffff : 0;
+    mbox[6] = 0;
+    if (!mbox_call()) return -1;
+    return (int32_t)mbox[5];
+}
+
 static void usb_hotplug_tick(void) {
     if (!g_real_hw) return;
-    static uint64_t last = 0;
+    static uint64_t last = 0, last_slow = 0;
     uint64_t now = con_micros();
-    if (last && now - last < 1000000ull) return;         // ~1 s between polls
+    // The hubs report port changes on their own (status-change endpoints), so a
+    // rescan with nothing to do costs no USB traffic: run it often, so a device
+    // that dropped off the bus is back within moments.
+    if (last && now - last < 100000ull) return;
     last = now;
 
     int ch = xhci_rescan();
+    if (!last_slow || now - last_slow >= 1000000ull) {   // the rest once a second
+        last_slow = now;
+        // Under-voltage as it happens, to match against USB devices dropping
+        // off the bus (a browning-out hub does that). Logged when it changes.
+        static int32_t pw_last = -2;
+        int32_t pw = board_throttled(1);
+        if (pw != pw_last || (pw > 0 && (pw & 0xf0000))) {
+            uart_hex("[BOARD] power flags (bit 0 under-voltage now, bit 16 since last): ", (uint32_t)pw);
+            pw_last = pw;
+        }
+        if (xhci_take_log_news()) flush_boot_log();      // e.g. a new touchpad's first reports
+        // Hardware tests end by pulling the power: once the log has been quiet
+        // for 5 s with something unsaved in it, write it out. Nothing is being
+        // typed then, so the pause of the SD write goes unnoticed.
+        static unsigned seen; static uint64_t grew;
+        unsigned tot = uart_log_total();
+        if (tot != seen) { seen = tot; grew = now; }
+        else if (tot != g_log_saved && now - grew >= 5000000ull) { flush_boot_log(); seen = uart_log_total(); }
+    }
     if (!ch) return;
+
+    // Keyboards and pointers come and go too (a laptop shell's hub, a dongle).
+    if (ch & XHCI_EV_KBD_NEW)  term_toast_show("USB keyboard connected", 1);
+    else if (ch & XHCI_EV_PTR_NEW) term_toast_show("USB mouse/touchpad connected", 1);
+    if (ch & XHCI_EV_KBD_GONE) term_toast_show("USB keyboard removed", 0);
+    else if (ch & XHCI_EV_PTR_GONE) term_toast_show("USB mouse/touchpad removed", 0);
 
     if (ch & 2)                                          // sticks removed
         for (int bd; (bd = msc_dead_blkdev()) >= 0; ) {
@@ -528,11 +576,10 @@ void kernel_main(void) {
     if (!g_kbd_ok && real_hw) {
         boot_msg("[USB] trying USB-A (PCIe/VL805 xHCI)...\n");
         uintptr_t xhci_mmio = pcie_init();
-        if (xhci_mmio) { g_xhci_ok = xhci_kbd_init(xhci_mmio); xhci_selftest(); }  /* Phase 2 self-test */
-        boot_msg(g_xhci_ok ? "[USB] USB-A keyboard ready\n"
+        if (xhci_mmio) { g_xhci_ok = xhci_kbd_init(xhci_mmio); xhci_selftest(); }  /* device tree */
+        boot_msg(g_xhci_ok && xhci_kbd_present() ? "[USB] USB-A keyboard ready\n"
                            : "[USB] no USB-A keyboard\n");
-        g_mouse_xhci = xhci_mouse_present();
-        if (g_mouse_xhci) boot_msg("[USB] mouse ready (USB-A)\n");
+        if (g_xhci_ok && xhci_mouse_present()) boot_msg("[USB] mouse/touchpad ready (USB-A)\n");
 
         // USB mass storage (Phase 3+4): bring up every BOT/SCSI stick as a blockdev
         // and graft each into the path tree at its own /USBn (first /USB, next

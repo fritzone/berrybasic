@@ -1908,7 +1908,7 @@ IF (KEYMOD AND 32) THEN PRINT "CapsLock is on"
 50 UNTIL K = 27
 ```
 
-The three lock keys work as you would expect: they toggle, they light the **LED on the keyboard**, and `CapsLock` capitalises the letters you type (only the letters - digits and symbols are unaffected, and `Shift` inverts it as usual). `NumLock` starts **on**, which is why the keypad types digits.
+The three lock keys work as you would expect: they toggle, they light the **LED on the keyboard**, and `CapsLock` capitalises the letters you type (only the letters - digits and symbols are unaffected, and `Shift` inverts it as usual). `NumLock` starts **off**, as on Linux and Windows; the keypad types digits either way. On a laptop keyboard with a keypad laid over its letter keys (such as the CrowView Note's, where `J` types `1`), `NumLock` switches that keypad on and off. If such a keyboard reports `NumLock` together with the F-key its Fn combination sits on, only `NumLock` is toggled.
 
 `KEYMOD` returns 0 when there is no USB keyboard - a serial terminal sends characters, and has no modifiers to report.
 

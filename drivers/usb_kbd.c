@@ -423,8 +423,8 @@ static int setup_hid(int new_addr, int ep0_mps, int lowspeed) {
     if (r < 0) { uart_puts("[USB] hid SET_CONFIG failed\n"); return -6; }
     usleep(5000);
 
-    // SET_PROTOCOL 0 (boot protocol, non-fatal if fails)
-    ctrl_xfer(new_addr, ep0_mps, lowspeed, 0x21, 0x0B, 0, 0, 0, 0);
+    // SET_PROTOCOL 0 (boot protocol, non-fatal if fails) - to the HID interface
+    ctrl_xfer(new_addr, ep0_mps, lowspeed, 0x21, 0x0B, 0, (uint16_t)hid_ifnum, 0, 0);
 
     // A boot mouse advertises protocol 2; anything else (keyboards report 1, and
     // some report 0) is handled on the keyboard path.
@@ -455,8 +455,9 @@ static int setup_hid(int new_addr, int ep0_mps, int lowspeed) {
 // hub_ep0_mps: initial EP0 MPS for hub (from device descriptor)
 // ---------------------------------------------------------------------------
 
-// Port status low-speed bit (wPortStatus bit 9).
+// Port status speed bits (wPortStatus bits 9 and 10).
 #define PORT_STS_LOWSPEED   (1u << 9)
+#define PORT_STS_HIGHSPEED  (1u << 10)
 
 static int enumerate_hub(int hub_devaddr, int hub_ep0_mps) {
     uart_puts("[HUB] enumerating hub...\n");
@@ -524,6 +525,14 @@ static int enumerate_hub(int hub_devaddr, int hub_ep0_mps) {
             uart_hex("[HUB] port after reset: ", ps);
         }
         int lowspeed = (ps & PORT_STS_LOWSPEED) ? 1 : 0;
+
+        // A full/low-speed device behind a high-speed hub (every keyboard and
+        // mouse behind a USB 2.0 hub, e.g. a laptop shell's) is reached through
+        // the hub's transaction translator with split transactions, which this
+        // driver does not implement. Say so rather than fail mysteriously.
+        if (((HPRT >> 17) & 3) == 0 && !(ps & PORT_STS_HIGHSPEED))
+            uart_puts("[HUB] full/low-speed device behind a high-speed hub: not supported on "
+                      "the USB-C port (no split transactions) - use a USB-A port\n");
 
         // Device is now at addr 0 on this port; give it the next free address.
         r = setup_hid(next_addr, 8, lowspeed);
